@@ -5,6 +5,7 @@ on:
   pull_request:
   workflow_dispatch:
 
+# The actual test logic lives in ci/run-ci.ps1 so it can be changed without editing this file.
 jobs:
   emulator-unit-tests:
     runs-on: ubuntu-latest
@@ -20,61 +21,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: pwsh7
-            exe: pwsh
-          - name: powershell51
-            exe: powershell
-    name: windows-${{ matrix.name }}
+        shell: [pwsh, powershell]
+    name: windows-${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v4
-
       - name: Run test_colors.bat through logterminal.ps1 (real ConPTY)
-        shell: cmd
-        run: |
-          mkdir out
-          ${{ matrix.exe }} -NoProfile -ExecutionPolicy Bypass -File .\logterminal.ps1 .\test_colors.bat .\out\t.log -html -rtf > out\raw_stdout.bin 2> out\stderr.txt
-          echo exit code was %ERRORLEVEL% > out\exitcode.txt
-          type out\exitcode.txt
-          type out\stderr.txt
-
-      - name: Show results
         shell: pwsh
-        run: |
-          Get-ChildItem out | Format-Table Name, Length
-          "--- t.log ---"; Get-Content out\t.log -Raw
-          "--- raw stdout (escaped) ---"
-          $b = [IO.File]::ReadAllBytes('out\raw_stdout.bin')
-          $s = [Text.Encoding]::UTF8.GetString($b)
-          $s -replace "`e", '<ESC>' -replace "`r", '<CR>' -replace "`a", '<BEL>'
-
-      - name: Assertions
-        shell: pwsh
-        run: |
-          $fail = @()
-          $exit = (Get-Content out\exitcode.txt -Raw)
-          if ($exit -notmatch 'was 7') { $fail += "exit code not 7: $exit" }
-          $log = Get-Content out\t.log -Raw
-          if ($log -match "`e") { $fail += 'ESC found in .log' }
-          if (($log -split "`n" | Where-Object { $_ -match 'Progress:' }).Count -ne 1) { $fail += 'progress line not exactly once' }
-          if ($log -notmatch 'Progress: \[####################\] 100%') { $fail += 'progress final state missing' }
-          if (($log -split "`n" | Where-Object { $_ -match 'Task A:' }).Count -ne 1) { $fail += 'Task A not exactly once' }
-          if ($log -match 'logterminal title test') { $fail += 'OSC title leaked into .log' }
-          if ($log -notmatch 'h\u00e9llo w\u00f6rld') { $fail += 'unicode text missing' }
-          $html = Get-Content out\t.html -Raw
-          if ($html -notmatch 'color:#C50F1F') { $fail += 'red ANSI colour missing from html' }
-          if ($html -notmatch 'background:#0037DA') { $fail += 'blue ANSI background missing from html' }
-          if ($html -notmatch 'color:#FF69B4') { $fail += 'truecolor pink missing from html' }
-          if ($html -notmatch 'color:#13A10E') { $fail += 'Write-Host Green (legacy attribute) missing from html' }
-          if ($html -notmatch '</html>') { $fail += 'html footer missing' }
-          $rtf = Get-Content out\t.rtf -Raw
-          if ($rtf -notmatch '\\cf\d+') { $fail += 'rtf has no colour codes' }
-          if (-not $rtf.TrimEnd().EndsWith('}')) { $fail += 'rtf not closed' }
-          if ($fail.Count) { $fail | ForEach-Object { Write-Host "::error::$_" }; exit 1 }
-          "all assertions passed"
-
+        run: pwsh -NoProfile -File ci\run-ci.ps1 -Shell ${{ matrix.shell }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: logterminal-output-${{ matrix.name }}
+          name: logterminal-output-${{ matrix.shell }}
           path: out/
