@@ -60,16 +60,9 @@ echo   you chose %errorlevel% (1 = Y, 2 = N)
 echo.
 
 echo [9] Window title set with ESC]0;...BEL (must not appear in the log)
+rem (the legacy "color" command is deliberately NOT tested here - see test_color_command.bat)
 <nul set /p ".=!ESC!]0;logterminal title test!ESC!\"
 echo   title changed (check the tab title)
-echo.
-
-echo [10] Legacy "color" command in a child cmd - runs LAST on purpose:
-echo      "color" changes the attribute of EVERY cell on the screen, so it
-echo      recolours all text above it (bright green), and "color 07" then turns
-echo      everything grey. That is normal console behaviour, not a logging bug.
-cmd /c "color 0A & echo   this line was printed after 'color 0A' (bright green on black) & color 07"
-echo   back to normal colours (everything above is now grey too)
 echo.
 
 echo === done - exiting with code 7 ===
