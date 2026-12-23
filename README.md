@@ -42,7 +42,8 @@ or with PowerShell 7: `pwsh -ExecutionPolicy Bypass -File .\logterminal.ps1 ...`
 | `-Rtf`              | Also write `<base>.rtf` (Consolas, text + background colours; opens in Word / WordPad / LibreOffice). |
 | `-Append`           | Append to existing output files instead of overwriting. |
 | `-NoHeader`         | Do not write the command line (`<current folder>><command you typed>`) as the first line of the files. |
-| `-KeepWrap`         | Write a line that wrapped on screen as several log lines (one per screen row) instead of joining it back into one long line. |
+| `-NoLineBreaks`     | Join lines that were broken at the right edge of the window back into one long line in the files. Every row that is filled to the last column is joined with the row below it, so a line that is *exactly* as wide as the window gets joined with the next line too (see notes). |
+| `-KeepWrap`         | Write every screen row as its own log line, even where the emulator knows a line was soft-wrapped. |
 | `-Width`, `-Height` | Force the size of the pseudo console (default: the current window size). |
 | `-RawDump <file>`   | Diagnostic: also save the raw byte stream from the pseudo console (escape codes included). Attach it when reporting a logging problem. |
 | `-AutoKeys <text>`, `-AutoKeysDelay <sec>`, `-AutoKeysWhen <regex>` | Type `<text>` into the child automatically, after the delay or as soon as the screen text matches the regex (unattended runs / tests). |
@@ -120,8 +121,8 @@ you to open a new window instead of silently running old code.
 ## Output formats
 
 * **.log** – UTF-8 (no BOM), Windows line endings, trailing spaces removed, tabs expanded to the
-  columns they occupied on screen. Lines that soft-wrapped in the window are joined back into one
-  logical line (use `-KeepWrap` to keep the screen layout).
+  columns they occupied on screen. Lines that wrap at the window edge are written as they appear on
+  screen unless you pass `-NoLineBreaks` (see notes).
 * **.html** – one `<pre>` block on a dark background, `<span>` elements for foreground/background
   colours (bold renders as the bright colour, like Windows Terminal). The file is a complete
   document after every update, so it opens in a browser (refresh to see progress) while the run
@@ -142,6 +143,12 @@ you to open a new window instead of silently running old code.
   colours back and forth mid-run will leave the still-visible lines in the last colour. `test_color_command.bat`
   demonstrates this.
 
+* **Long lines wrap in the files like on screen.** The emulator joins soft-wrapped lines when the
+  terminal stream lets it see the wrap, but ConPTY on Windows 10 sends a wrapped line as `text + CR LF`,
+  exactly like a line that ends there, so in practice the files show the same line breaks as the window.
+  `-NoLineBreaks` joins every row that is filled to the last column with the row below it; the only
+  thing it gets wrong is a line that is exactly as wide as the window, which is then glued to the next
+  line. Alternatively run in a wide window, or pass `-Width 300`, so fewer lines wrap at all.
 * Legacy colours set with `color`/`SetConsoleTextAttribute` arrive as the 16 standard colours
   and are shown with Windows Terminal's default *Campbell* palette in the `.html`/`.rtf`. If you
   use a different colour scheme in Windows Terminal, the live display uses your scheme while the

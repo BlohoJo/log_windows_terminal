@@ -56,8 +56,16 @@
     Do not write the "<current folder>><command line>" header line at the top of the output files.
 
 .PARAMETER KeepWrap
-    By default a long line that wraps in the terminal is written to the log as one long line.
-    With -KeepWrap each wrapped screen row becomes its own log line (exactly as laid out on screen).
+    Write each screen row as its own log line, exactly as laid out on screen, even where the emulator
+    knows that a line was soft-wrapped. (Cannot be combined with -NoLineBreaks.)
+
+.PARAMETER NoLineBreaks
+    Join lines that were broken at the right edge of the terminal window back into one long line in
+    the .log/.html/.rtf. ConPTY on Windows 10 sends a wrapped line as "text + CR LF", which cannot be
+    told apart from a line that really ends there, so this option joins every row that is filled to the
+    last column with the row below it. Side effect: a line that is exactly as wide as the window is
+    joined with the next line as well. Tip: run with a wider window (or -Width 300) so that fewer lines
+    wrap in the first place.
 
 .PARAMETER Width
     Override the width (columns) of the pseudo console. Default: current window width.
@@ -115,6 +123,7 @@ param(
     [switch]$Rtf,
     [switch]$Append,
     [switch]$KeepWrap,
+    [switch]$NoLineBreaks,
     [switch]$NoHeader,
     [int]$Width = 0,
     [int]$Height = 0,
@@ -125,6 +134,7 @@ param(
 )
 
 Set-StrictMode -Version 2
+if ($KeepWrap -and $NoLineBreaks) { Write-Host 'logterminal: -KeepWrap and -NoLineBreaks cannot be combined.' -ForegroundColor Red; exit 2 }
 $ErrorActionPreference = 'Stop'
 
 # The command as typed, for the header line of the output files. $MyInvocation.Line is empty when the
@@ -140,7 +150,7 @@ $invocationText = $invocationText.Trim()
 
 function Show-Usage {
     Write-Host ''
-    Write-Host 'Usage:  .\logterminal.ps1 <command or batch file> <logfile> [-Html] [-Rtf] [-Append] [-KeepWrap] [-NoHeader]'
+    Write-Host 'Usage:  .\logterminal.ps1 <command or batch file> <logfile> [-Html] [-Rtf] [-Append] [-KeepWrap] [-NoLineBreaks] [-NoHeader]'
     Write-Host 'Example: .\logterminal.ps1 mybatchfile.bat "C:\temp\mybatchfile.log" -rtf -html'
     Write-Host 'Help:    Get-Help .\logterminal.ps1 -Full'
     Write-Host ''
@@ -250,6 +260,7 @@ try {
     if ($rows -lt 3) { $rows = 3 }
 
     $emulator = New-Object LogTerminal.Emulator($cols, $rows, (-not $KeepWrap))
+    if ($NoLineBreaks) { $emulator.JoinFullRows = $true }
     try {
         $emulator.AddSink((New-Object LogTerminal.TextSink($logFull, [bool]$Append)))
         if ($Html) { $emulator.AddSink((New-Object LogTerminal.HtmlSink($htmlFull, [bool]$Append, ('logterminal - ' + $cmdText)))) }

@@ -56,8 +56,16 @@
     Do not write the "<current folder>><command line>" header line at the top of the output files.
 
 .PARAMETER KeepWrap
-    By default a long line that wraps in the terminal is written to the log as one long line.
-    With -KeepWrap each wrapped screen row becomes its own log line (exactly as laid out on screen).
+    Write each screen row as its own log line, exactly as laid out on screen, even where the emulator
+    knows that a line was soft-wrapped. (Cannot be combined with -NoLineBreaks.)
+
+.PARAMETER NoLineBreaks
+    Join lines that were broken at the right edge of the terminal window back into one long line in
+    the .log/.html/.rtf. ConPTY on Windows 10 sends a wrapped line as "text + CR LF", which cannot be
+    told apart from a line that really ends there, so this option joins every row that is filled to the
+    last column with the row below it. Side effect: a line that is exactly as wide as the window is
+    joined with the next line as well. Tip: run with a wider window (or -Width 300) so that fewer lines
+    wrap in the first place.
 
 .PARAMETER Width
     Override the width (columns) of the pseudo console. Default: current window width.
@@ -115,6 +123,7 @@ param(
     [switch]$Rtf,
     [switch]$Append,
     [switch]$KeepWrap,
+    [switch]$NoLineBreaks,
     [switch]$NoHeader,
     [int]$Width = 0,
     [int]$Height = 0,
@@ -125,6 +134,7 @@ param(
 )
 
 Set-StrictMode -Version 2
+if ($KeepWrap -and $NoLineBreaks) { Write-Host 'logterminal: -KeepWrap and -NoLineBreaks cannot be combined.' -ForegroundColor Red; exit 2 }
 $ErrorActionPreference = 'Stop'
 
 # The command as typed, for the header line of the output files. $MyInvocation.Line is empty when the
@@ -140,7 +150,7 @@ $invocationText = $invocationText.Trim()
 
 function Show-Usage {
     Write-Host ''
-    Write-Host 'Usage:  .\logterminal.ps1 <command or batch file> <logfile> [-Html] [-Rtf] [-Append] [-KeepWrap] [-NoHeader]'
+    Write-Host 'Usage:  .\logterminal.ps1 <command or batch file> <logfile> [-Html] [-Rtf] [-Append] [-KeepWrap] [-NoLineBreaks] [-NoHeader]'
     Write-Host 'Example: .\logterminal.ps1 mybatchfile.bat "C:\temp\mybatchfile.log" -rtf -html'
     Write-Host 'Help:    Get-Help .\logterminal.ps1 -Full'
     Write-Host ''
@@ -175,7 +185,7 @@ namespace LogTerminal
     // Lets the script detect that an older build of these types is already loaded in this PowerShell session.
     public static class BuildInfo
     {
-        public const string Id = "9d6508257d89";
+        public const string Id = "925f7a8a6e3c";
     }
 
     // ------------------------------------------------------------------
@@ -341,6 +351,20 @@ namespace LogTerminal
         private int _lastCp = -1;
         private List<ILineSink> _sinks = new List<ILineSink>();
         private bool _joinWrapped;
+        // -NoLineBreaks: also treat a row whose last column holds a character as continuing on the next
+        // row. Needed because ConPTY (Windows 10) sends a soft-wrapped line as text + CR LF, so the wrap
+        // flag is never set and there is nothing else to tell a wrapped line from one that just fits.
+        public bool JoinFullRows;
+
+        private bool Continues(Row r)
+        {
+            if (r.Wrapped) return true;
+            if (!JoinFullRows) return false;
+            Cell last = r.Cells[r.Cells.Length - 1];
+            if (last.Text != null && last.Text != " ") return true;
+            if (r.Cells.Length >= 2 && last.Wide == 2 && r.Cells[r.Cells.Length - 2].Text != null) return true; // wide char in the last two columns
+            return false;
+        }
         private List<Cell> _pending = new List<Cell>();
         private bool _dirty;
         private bool _liveDirty;
@@ -1034,7 +1058,7 @@ namespace LogTerminal
             if (_joinWrapped)
             {
                 _pending.AddRange(r.Cells);
-                if (r.Wrapped) return;
+                if (Continues(r)) return;
                 Cell[] line = _pending.ToArray();
                 _pending.Clear();
                 Emit(line);
@@ -1117,7 +1141,7 @@ namespace LogTerminal
                 if (_joinWrapped)
                 {
                     pend.AddRange(scr[y].Cells);
-                    if (scr[y].Wrapped) continue;
+                    if (Continues(scr[y])) continue;
                     res.Add(pend.ToArray());
                     pend.Clear();
                 }
@@ -2039,7 +2063,7 @@ namespace LogTerminal
 }
 '@
 
-if (('LogTerminal.PtySession' -as [type]) -and -not (('LogTerminal.BuildInfo' -as [type]) -and [LogTerminal.BuildInfo]::Id -eq '9d6508257d89')) {
+if (('LogTerminal.PtySession' -as [type]) -and -not (('LogTerminal.BuildInfo' -as [type]) -and [LogTerminal.BuildInfo]::Id -eq '925f7a8a6e3c')) {
     # .NET cannot unload types: an older version of this script already ran in this PowerShell window
     Write-Host 'logterminal: an older version of logterminal.ps1 was already loaded in this PowerShell session.' -ForegroundColor Red
     Write-Host '             Open a new PowerShell window (or tab) and run the script again.' -ForegroundColor Red
@@ -2124,6 +2148,7 @@ try {
     if ($rows -lt 3) { $rows = 3 }
 
     $emulator = New-Object LogTerminal.Emulator($cols, $rows, (-not $KeepWrap))
+    if ($NoLineBreaks) { $emulator.JoinFullRows = $true }
     try {
         $emulator.AddSink((New-Object LogTerminal.TextSink($logFull, [bool]$Append)))
         if ($Html) { $emulator.AddSink((New-Object LogTerminal.HtmlSink($htmlFull, [bool]$Append, ('logterminal - ' + $cmdText)))) }
