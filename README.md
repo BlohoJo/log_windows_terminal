@@ -43,6 +43,8 @@ or with PowerShell 7: `pwsh -ExecutionPolicy Bypass -File .\logterminal.ps1 ...`
 | `-Append`           | Append to existing output files instead of overwriting. |
 | `-KeepWrap`         | Write a line that wrapped on screen as several log lines (one per screen row) instead of joining it back into one long line. |
 | `-Width`, `-Height` | Force the size of the pseudo console (default: the current window size). |
+| `-RawDump <file>`   | Diagnostic: also save the raw byte stream from the pseudo console (escape codes included). Attach it when reporting a logging problem. |
+| `-AutoKeys <text>`, `-AutoKeysDelay <sec>` | Type `<text>` into the child automatically after the delay (unattended runs / tests). |
 
 Switch names are case-insensitive, so `-rtf -html` as in the examples is fine.
 `Get-Help .\logterminal.ps1 -Full` shows the built-in help.
