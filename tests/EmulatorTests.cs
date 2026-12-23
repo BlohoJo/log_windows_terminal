@@ -54,6 +54,7 @@ public static class Tests
         Console.WriteLine("temp dir: " + _tmp);
 
         TestProgressBarCR();
+        TestWin32InputMode();
         TestConPtyRepaint();
         TestWrapJoin();
         TestWrapKeep();
@@ -405,5 +406,21 @@ public static class Tests
         e.FeedString("a\r\n\r\nb\r\n\r\n\r\n");
         e.Finish();
         Check(s.Lines.Count == 3 && Joined(s) == "a\n\nb", "trailing blank rows dropped, inner blank kept", Joined(s));
+    }
+
+    static void TestWin32InputMode()
+    {
+        Console.WriteLine("Win32InputMode");
+        MemSink s; Emulator e = Make(20, 3, true, out s);
+        Check(!e.Win32InputMode, "win32-input-mode off by default", "");
+        e.FeedString("\x1b[?9001h\x1b[?1004h");
+        Check(e.Win32InputMode, "ESC[?9001h turns win32-input-mode on", "");
+        e.FeedString("\x1b[?9001l");
+        Check(!e.Win32InputMode, "ESC[?9001l turns it off again", "");
+        Check(s.Lines.Count == 0, "mode sequences produce no output", s.Lines.Count.ToString());
+        System.Text.StringBuilder sb = new System.Text.StringBuilder();
+        PtySession.AppendWin32Key(sb, 0x4E, 49, 'N', true, 0x10, 1);
+        PtySession.AppendWin32Key(sb, 0x4E, 49, 'N', false, 0x10, 0);
+        Check(sb.ToString() == "\x1b[78;49;78;1;16;1_\x1b[78;49;78;0;16;1_", "win32 key record format", sb.ToString());
     }
 }

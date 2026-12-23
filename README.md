@@ -78,7 +78,10 @@ garbage because of cursor movement and screen repaints. So instead:
 2. The raw output stream is **passed straight through to your terminal**, so you see everything
    live, in colour. Your keyboard is forwarded to the child, so `pause`, `set /p`, `choice` and
    Ctrl+C (`Terminate batch job (Y/N)?`) behave as in a normal cmd window. Window resizes are
-   forwarded as well.
+   forwarded as well. When the pseudo console asks for it (`ESC[?9001h`, newer conhost versions
+   on Windows 11 / Server 2022+), keys are forwarded as complete win32-input-mode key records,
+   so arrow keys, function keys and modifier combinations arrive intact and `choice` does not
+   discard them; older systems (Windows 10) get plain characters as before.
 3. The same stream is fed to a **built-in terminal emulator** (screen buffer with per-cell
    colours/attributes; handles CR, LF, BS, tabs, SGR colours, cursor positioning, erase,
    insert/delete, scroll regions, alternate screen, wrapping, UTF-8 split across reads, ...).
