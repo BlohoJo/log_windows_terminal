@@ -1,0 +1,409 @@
+// Unit tests for the LogTerminal emulator + sinks. Runs on mono/.NET (no Win32 calls).
+// Build: mcs -langversion:5 -out:tests.exe <extracted LogTerminal.cs> EmulatorTests.cs ; mono tests.exe
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using LogTerminal;
+
+public sealed class MemSink : ILineSink
+{
+    public List<string> Lines = new List<string>();
+    public int Flushes;
+    public void OnLine(Cell[] cells, int count) { Lines.Add(TextSink.LineText(cells, count)); }
+    public void Flush() { Flushes++; }
+    public void Close() { }
+}
+
+public static class Tests
+{
+    static int _failed, _passed;
+    static string _tmp;
+
+    static void Check(bool cond, string name, string detail)
+    {
+        if (cond) { _passed++; Console.WriteLine("  ok   " + name); }
+        else { _failed++; Console.WriteLine("  FAIL " + name + (detail != null ? "\n       " + detail.Replace("\n", "\n       ") : "")); }
+    }
+
+    static void Eq(string expected, string actual, string name)
+    {
+        Check(expected == actual, name, "expected: " + Show(expected) + "\nactual:   " + Show(actual));
+    }
+
+    static string Show(string s) { return s == null ? "<null>" : "\"" + s.Replace("\r", "\\r").Replace("\n", "\\n").Replace("\x1b", "\\e") + "\""; }
+
+    // Emulator with a memory sink; returns (emu, sink)
+    static Emulator Make(int cols, int rows, bool join, out MemSink sink)
+    {
+        Emulator e = new Emulator(cols, rows, join);
+        sink = new MemSink();
+        e.AddSink(sink);
+        return e;
+    }
+
+    static string Joined(MemSink s) { return string.Join("\n", s.Lines.ToArray()); }
+
+    static void Scroll(Emulator e, int n) { for (int i = 0; i < n; i++) e.FeedString("\r\n"); }
+
+    static void Main()
+    {
+        _tmp = Path.Combine(Path.GetTempPath(), "logterminal-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tmp);
+        Console.WriteLine("temp dir: " + _tmp);
+
+        TestProgressBarCR();
+        TestConPtyRepaint();
+        TestWrapJoin();
+        TestWrapKeep();
+        TestUtf8Split();
+        TestColorsHtmlRtf();
+        TestAltScreen();
+        TestClearScreenLogsContent();
+        TestScrollRegion();
+        TestInsertDelete();
+        TestTabsBackspace();
+        TestOscDropped();
+        TestCursorMoves();
+        TestResizeShrink();
+        TestAppendHtmlRtf();
+        TestFlushOnDirty();
+        TestWideChars();
+        TestNoEscapesEver();
+        TestCursorUpOverwrite();
+        TestEraseWithBackground();
+        TestFinishTrimsBlankRows();
+
+        Console.WriteLine();
+        Console.WriteLine(_passed + " passed, " + _failed + " failed");
+        try { Directory.Delete(_tmp, true); } catch (Exception) { }
+        Environment.Exit(_failed == 0 ? 0 : 1);
+    }
+
+    // 1. \r progress bar redraws must collapse to the final state
+    static void TestProgressBarCR()
+    {
+        Console.WriteLine("ProgressBarCR");
+        MemSink s; Emulator e = Make(40, 5, true, out s);
+        e.FeedString("Start\r\n");
+        for (int p = 0; p <= 100; p += 10) e.FeedString("Progress: [" + new string('#', p / 10) + new string('.', 10 - p / 10) + "] " + p + "%\r");
+        e.FeedString("\r\nDone\r\n");
+        e.Finish();
+        Eq("Start\nProgress: [##########] 100%\nDone", Joined(s), "final state only");
+    }
+
+    // 2. ConPTY style: lines painted, then cursor moved back and a line repainted/erased; later scrolls
+    static void TestConPtyRepaint()
+    {
+        Console.WriteLine("ConPtyRepaint");
+        MemSink s; Emulator e = Make(30, 6, true, out s);
+        e.FeedString("\x1b[?25l\x1b[2J\x1b[m\x1b[H"); // ConPTY first paint
+        e.FeedString("line 1\r\nline 2\r\nline 3\r\nline 4\r\n");
+        // conhost repaints line 2 at absolute position with EL, then returns to the bottom
+        e.FeedString("\x1b[2;1H\x1b[Kline 2 (updated)\x1b[5;1H");
+        // paint a line, then repaint the same line again (dirty region repaint, must not duplicate)
+        e.FeedString("line 5\x1b[5;1Hline 5\x1b[K\r\n");
+        // scroll optimisation: newline at the bottom then paint the new row with CUP
+        e.FeedString("\x1b[6;1Hline 6\x1b[?25h");
+        Scroll(e, 6); // scroll everything off the top; the 6 lines must be logged exactly once
+        e.Finish();
+        Eq("line 1\nline 2 (updated)\nline 3\nline 4\nline 5\nline 6", Joined(s), "repaint without duplicates");
+    }
+
+    // 3. soft-wrapped lines are joined (default)
+    static void TestWrapJoin()
+    {
+        Console.WriteLine("WrapJoin");
+        MemSink s; Emulator e = Make(20, 4, true, out s);
+        string longLine = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghi"; // 45 chars
+        e.FeedString(longLine + "\r\nnext\r\n");
+        e.FeedString("exactly twenty chars\r\nafter\r\n"); // 20 chars exactly: wrap pending, then CRLF -> no blank line
+        e.Finish();
+        Eq(longLine + "\nnext\nexactly twenty chars\nafter", Joined(s), "joined logical lines");
+    }
+
+    static void TestWrapKeep()
+    {
+        Console.WriteLine("WrapKeep");
+        MemSink s; Emulator e = Make(20, 4, false, out s);
+        string longLine = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghi";
+        e.FeedString(longLine + "\r\nnext\r\n");
+        e.Finish();
+        Eq("ABCDEFGHIJKLMNOPQRST\nUVWXYZ0123456789abcd\nefghi\nnext", Joined(s), "visual rows kept");
+    }
+
+    // 5. UTF-8 sequences split across read boundaries
+    static void TestUtf8Split()
+    {
+        Console.WriteLine("Utf8Split");
+        string text = "héllo wörld ✓ 日本 \U0001F600 end";
+        byte[] bytes = Encoding.UTF8.GetBytes(text + "\r\n");
+        bool allOk = true; string firstBad = null;
+        for (int cut = 1; cut < bytes.Length; cut++)
+        {
+            MemSink s; Emulator e = Make(60, 3, true, out s);
+            e.Feed(bytes, 0, cut);
+            e.Feed(bytes, cut, bytes.Length - cut);
+            e.Finish();
+            if (Joined(s) != text) { allOk = false; if (firstBad == null) firstBad = "cut=" + cut + " -> " + Show(Joined(s)); }
+        }
+        Check(allOk, "every split point decodes identically", firstBad);
+        // byte at a time, also with an escape sequence split
+        {
+            MemSink s; Emulator e = Make(60, 3, true, out s);
+            byte[] b2 = Encoding.UTF8.GetBytes("\x1b[31mré\x1b[0md ✓\r\n");
+            for (int i = 0; i < b2.Length; i++) e.Feed(b2, i, 1);
+            e.Finish();
+            Eq("réd ✓", Joined(s), "byte-at-a-time with split escape");
+        }
+    }
+
+    // 6. colours in HTML and RTF
+    static void TestColorsHtmlRtf()
+    {
+        Console.WriteLine("ColorsHtmlRtf");
+        string html = Path.Combine(_tmp, "c.html"), rtf = Path.Combine(_tmp, "c.rtf"), log = Path.Combine(_tmp, "c.log");
+        Emulator e = new Emulator(40, 4, true);
+        e.AddSink(new TextSink(log, false));
+        e.AddSink(new HtmlSink(html, false, "t"));
+        e.AddSink(new RtfSink(rtf, false, 40));
+        e.FeedString("\x1b[31mred\x1b[0m plain \x1b[1;32mboldgreen\x1b[m\r\n");
+        e.FeedString("\x1b[38;5;208morange\x1b[0m \x1b[38;2;1;2;3mtrue\x1b[0m \x1b[7mrev\x1b[0m \x1b[44mbluebg\x1b[0m\r\n");
+        e.FeedString("\x1b[38:2::10:20:30mcolon\x1b[0m \x1b[4munder\x1b[24m <&>\r\n");
+        e.Finish(); e.CloseSinks();
+        string h = File.ReadAllText(html), r = File.ReadAllText(rtf), l = File.ReadAllText(log);
+        Eq("red plain boldgreen\r\norange true rev bluebg\r\ncolon under <&>\r\n", l, "plain log text");
+        Check(h.Contains("<span style=\"color:#C50F1F;\">red</span> plain <span style=\"color:#16C60C;\">boldgreen</span>"), "html red + bold->bright green", h);
+        Check(h.Contains("color:#FF8700;\">orange"), "html 256-colour", h);
+        Check(h.Contains("color:#010203;\">true"), "html truecolor", h);
+        Check(h.Contains("style=\"color:#0C0C0C;background:#CCCCCC;\">rev"), "html reverse video", h);
+        Check(h.Contains("background:#0037DA;\">bluebg"), "html blue background", h);
+        Check(h.Contains("color:#0A141E;\">colon"), "html colon-form truecolor", h);
+        Check(h.Contains("<span class=\"u\">under</span> &lt;&amp;&gt;"), "html underline + escaping", h);
+        Check(h.TrimEnd().EndsWith("</pre></body></html>"), "html footer", null);
+        Check(h.StartsWith("<!DOCTYPE html>"), "html header", null);
+        Check(r.StartsWith("{\\rtf1") && r.TrimEnd().EndsWith("}"), "rtf braces", null);
+        Check(r.Contains("\\cf2\\highlight1 red"), "rtf red (colour table index 2)", r);
+        Check(r.Contains("\\cf11\\highlight1 boldgreen") || r.Contains("\\cf11\\highlight1\\b boldgreen"), "rtf bold green -> bright green", r);
+        Check(r.Contains("\\cf1\\highlight8 rev"), "rtf reverse", r);
+        Check(r.Contains("\\cf8\\highlight5 bluebg"), "rtf blue bg", r);
+        Check(r.Contains("\\cf209\\highlight1 orange"), "rtf 256-colour index", r);
+        Check(Regex.Matches(r, "\\\\red").Count == 256, "rtf colour table has 256 entries", null);
+        Check(!r.Contains("\x1b") && !h.Contains("\x1b"), "no escape codes in html/rtf", null);
+    }
+
+    // 7. alternate screen
+    static void TestAltScreen()
+    {
+        Console.WriteLine("AltScreen");
+        MemSink s; Emulator e = Make(30, 4, true, out s);
+        e.FeedString("main 1\r\nmain 2\r\n");
+        e.FeedString("\x1b[?1049h\x1b[Halt screen text\x1b[2;1Hsecond alt\x1b[?1049l");
+        e.FeedString("main 3\r\n");
+        e.Finish();
+        Eq("alt screen text\nsecond alt\nmain 1\nmain 2\nmain 3", Joined(s), "alt content logged, main intact");
+    }
+
+    // 8. cls: what was visible gets logged
+    static void TestClearScreenLogsContent()
+    {
+        Console.WriteLine("ClearScreen");
+        MemSink s; Emulator e = Make(30, 5, true, out s);
+        e.FeedString("before 1\r\nbefore 2\r\n\x1b[2J\x1b[Hafter\r\n");
+        e.Finish();
+        Eq("before 1\nbefore 2\nafter", Joined(s), "content before cls kept");
+    }
+
+    // 9. scroll regions: lines leaving a region that does not start at the top are NOT logged
+    static void TestScrollRegion()
+    {
+        Console.WriteLine("ScrollRegion");
+        MemSink s; Emulator e = Make(30, 5, true, out s);
+        e.FeedString("header\r\n");
+        e.FeedString("\x1b[2;4r\x1b[2;1H");
+        e.FeedString("a\r\nb\r\nc\r\nd\r\ne\r\n"); // region rows 2-4: a,b,c scroll out of the region (not logged); d,e,blank remain
+        e.FeedString("\x1b[r\x1b[5;1Hfooter");
+        e.Finish();
+        Eq("header\nd\ne\n\nfooter", Joined(s), "region scrolling");
+        // region at top: lines scrolling off the top row are logged
+        Emulator e2 = Make(30, 5, true, out s);
+        e2.FeedString("\x1b[1;3r1\r\n2\r\n3\r\n4\r\n5\r\n\x1b[r");
+        e2.Finish();
+        Eq("1\n2\n3\n4\n5", Joined(s), "top region logs scrolled lines");
+    }
+
+    // 10. ICH/DCH/IL/DL/ECH
+    static void TestInsertDelete()
+    {
+        Console.WriteLine("InsertDelete");
+        MemSink s; Emulator e = Make(30, 4, true, out s);
+        e.FeedString("abcdef\x1b[3G\x1b[2@XY");             // insert 2 blanks at col 3, type XY -> abXYcdef
+        e.FeedString("\x1b[7G\x1b[P");                        // delete 'e' (col 7) -> abXYcdf
+        e.FeedString("\r\nrow2\r\nrow3\x1b[2;1H\x1b[L");    // insert blank line above row2 -> row2 moves to 3, row3 to 4
+        e.FeedString("\x1b[3;1H\x1b[M");                      // delete row 3 (row2) -> row3 moves up
+        e.FeedString("\x1b[3;3H\x1b[2X");                     // erase 2 chars in row3 at col 3 -> "ro"
+        e.Finish();
+        Eq("abXYcdf\n\nro", Joined(s), "insert/delete chars and lines");
+    }
+
+    // 11. tabs and backspace
+    static void TestTabsBackspace()
+    {
+        Console.WriteLine("TabsBackspace");
+        MemSink s; Emulator e = Make(40, 3, true, out s);
+        e.FeedString("a\tb\tc\r\n");
+        e.FeedString("abc\b\bXY\r\n");
+        e.FeedString("12345678\tX\r\n");
+        e.Finish();
+        Eq("a       b       c\naXY\n12345678        X", Joined(s), "tab stops every 8, BS overwrites");
+    }
+
+    // 12. OSC (titles) and DCS dropped entirely
+    static void TestOscDropped()
+    {
+        Console.WriteLine("OscDropped");
+        MemSink s; Emulator e = Make(40, 3, true, out s);
+        e.FeedString("\x1b]0;my window title\x07one\r\n\x1b]2;other\x1b\\two\r\n\x1bP+q544e\x1b\\three\r\n");
+        e.Finish();
+        Eq("one\ntwo\nthree", Joined(s), "OSC/DCS content not printed");
+    }
+
+    // 13. assorted cursor movement
+    static void TestCursorMoves()
+    {
+        Console.WriteLine("CursorMoves");
+        MemSink s; Emulator e = Make(20, 5, true, out s);
+        e.FeedString("\x1b[3;5HX");          // CUP row3 col5
+        e.FeedString("\x1b[2A\x1b[3DY");     // up 2, left 3 -> row1 col 3
+        e.FeedString("\x1b[4dZ");            // VPA row 4 (col after Y = col 4)
+        e.FeedString("\x1b[10GW");           // CHA col 10
+        e.FeedString("\x1b[s\x1b[1;1HS\x1b[uV"); // save, home, restore
+        e.FeedString("\x1b[5;1H\x1b[1Eend");  // CNL from last row: stays on last row
+        e.Finish();
+        Eq("S Y\n\n    X\n   Z     WV\nend", Joined(s), "CUP/CUU/CUB/VPA/CHA/save/restore");
+    }
+
+    // 14. shrinking the window: rows leaving the top are logged, no duplicates afterwards
+    static void TestResizeShrink()
+    {
+        Console.WriteLine("ResizeShrink");
+        MemSink s; Emulator e = Make(30, 6, true, out s);
+        e.FeedString("r1\r\nr2\r\nr3\r\nr4\r\nr5"); // cursor on row 5 (index 4), row 6 blank
+        e.Resize(30, 3);                             // 3 rows removed: 1 blank from bottom, 2 from the top
+        Eq("r1\nr2", Joined(s), "rows scrolled off by shrink");
+        e.FeedString("\r\nr6\r\n");
+        e.Finish();
+        Eq("r1\nr2\nr3\nr4\nr5\nr6", Joined(s), "continues without duplicates");
+        Emulator e2 = Make(30, 3, true, out s);
+        e2.FeedString("w1\r\n");
+        e2.Resize(50, 10);
+        e2.FeedString("w2\r\n");
+        e2.Finish();
+        Eq("w1\nw2", Joined(s), "grow keeps content");
+    }
+
+    // 15. -Append on html/rtf continues the existing document
+    static void TestAppendHtmlRtf()
+    {
+        Console.WriteLine("AppendHtmlRtf");
+        string html = Path.Combine(_tmp, "a.html"), rtf = Path.Combine(_tmp, "a.rtf"), log = Path.Combine(_tmp, "a.log");
+        for (int run = 0; run < 2; run++)
+        {
+            Emulator e = new Emulator(20, 3, true);
+            e.AddSink(new TextSink(log, run > 0));
+            e.AddSink(new HtmlSink(html, run > 0, "t"));
+            e.AddSink(new RtfSink(rtf, run > 0, 20));
+            e.FeedString("run " + run + "\r\n");
+            e.Finish(); e.CloseSinks();
+        }
+        string h = File.ReadAllText(html), r = File.ReadAllText(rtf), l = File.ReadAllText(log);
+        Eq("run 0\r\nrun 1\r\n", l, "log appended");
+        Check(Regex.Matches(h, "<!DOCTYPE").Count == 1 && Regex.Matches(h, "</html>").Count == 1 && h.Contains("run 0\n") && h.Contains("run 1\n"), "html single header/footer", h);
+        Check(Regex.Matches(r, "\\{\\\\rtf1").Count == 1 && r.Contains("run 0") && r.Contains("run 1") && r.TrimEnd().EndsWith("}"), "rtf single header/footer", r);
+        int opens = 0, closes = 0; bool esc = false;
+        foreach (char c in r) { if (esc) { esc = false; continue; } if (c == '\\') esc = true; else if (c == '{') opens++; else if (c == '}') closes++; }
+        Check(opens == closes, "rtf braces balanced (" + opens + "/" + closes + ")", null);
+    }
+
+    // 16. flush happens when lines were emitted
+    static void TestFlushOnDirty()
+    {
+        Console.WriteLine("FlushOnDirty");
+        MemSink s; Emulator e = Make(20, 2, true, out s);
+        e.FeedString("x");
+        Check(!e.FlushIfDirty(), "no flush without finalized lines", null);
+        e.FeedString("\r\ny\r\n");
+        Check(e.FlushIfDirty() && s.Flushes == 1, "flush after line scrolled off", null);
+        Check(!e.FlushIfDirty(), "not dirty twice", null);
+    }
+
+    // 17. wide characters take two cells
+    static void TestWideChars()
+    {
+        Console.WriteLine("WideChars");
+        MemSink s; Emulator e = Make(10, 3, true, out s);
+        e.FeedString("日本語テスト\r\n");           // 6 wide chars = 12 cells -> wraps after 5 (10 cells)
+        e.FeedString("ab日\x1b[3GX\r\n");           // overwrite first half of the wide char
+        e.Finish();
+        Eq("日本語テスト\nabX", Joined(s), "wide char wrapping and overwrite");
+    }
+
+    // 18. big random-ish stream: output must never contain ESC or C0 controls
+    static void TestNoEscapesEver()
+    {
+        Console.WriteLine("NoEscapesEver");
+        MemSink s; Emulator e = Make(50, 8, true, out s);
+        Random rnd = new Random(1234);
+        string[] seqs = { "\x1b[1;31m", "\x1b[0m", "\x1b[K", "\x1b[2K", "\x1b[H", "\x1b[3;4H", "\x1b[?25l", "\x1b[?25h", "\x1b]0;t\x07", "\r", "\r\n", "\t", "\b", "\x1b[2J", "\x1b[s", "\x1b[u", "\x1b[38;2;10;20;30m", "\x1b[5A", "\x1b[3B", "\x1b[7C", "\x1b[2D", "\x1b[L", "\x1b[M", "\x1b[@", "\x1b[P", "\x1b[X", "\x1b[2;6r", "\x1b[r", "\x1b7", "\x1b8", "\x1bM", "\x1b[?1049h", "\x1b[?1049l", "\x1b(B", "\x1b[0;1;4;7;38;5;100;48;5;20m" };
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 5000; i++)
+        {
+            if (rnd.Next(3) == 0) sb.Append(seqs[rnd.Next(seqs.Length)]);
+            else sb.Append((char)('a' + rnd.Next(26)));
+        }
+        byte[] bytes = Encoding.UTF8.GetBytes(sb.ToString());
+        int off = 0;
+        while (off < bytes.Length) { int n = Math.Min(rnd.Next(1, 40), bytes.Length - off); e.Feed(bytes, off, n); off += n; }
+        e.Finish();
+        string all = Joined(s);
+        bool clean = true;
+        foreach (char c in all) if (c < 0x20 && c != '\n') clean = false;
+        Check(clean && !all.Contains("\x1b"), "no control characters in output (" + s.Lines.Count + " lines)", null);
+    }
+
+    // 19. cursor-up redraw (multi-line progress such as PowerShell/npm style) collapses to final frame
+    static void TestCursorUpOverwrite()
+    {
+        Console.WriteLine("CursorUpOverwrite");
+        MemSink s; Emulator e = Make(30, 6, true, out s);
+        e.FeedString("Task A: 10%\r\nTask B: 20%\r\n");
+        e.FeedString("\x1b[2A\rTask A: 100%\x1b[K\r\n\rTask B: 100%\x1b[K\r\n");
+        e.FeedString("finished\r\n");
+        e.Finish();
+        Eq("Task A: 100%\nTask B: 100%\nfinished", Joined(s), "redraw with CUU");
+    }
+
+    // 20. erase uses the current background colour (color 1F + cls style)
+    static void TestEraseWithBackground()
+    {
+        Console.WriteLine("EraseWithBackground");
+        string html = Path.Combine(_tmp, "bg.html");
+        Emulator e = new Emulator(10, 2, true);
+        e.AddSink(new HtmlSink(html, false, "t"));
+        e.FeedString("\x1b[44m\x1b[2Jhi\r\n\r\n");
+        e.Finish(); e.CloseSinks();
+        string h = File.ReadAllText(html);
+        Check(h.Contains("<span style=\"background:#0037DA;\">hi        </span>"), "erased cells keep background", h);
+    }
+
+    // 21. Finish writes screen rows up to the last non-blank one, nothing more
+    static void TestFinishTrimsBlankRows()
+    {
+        Console.WriteLine("FinishTrimsBlankRows");
+        MemSink s; Emulator e = Make(10, 10, true, out s);
+        e.FeedString("a\r\n\r\nb\r\n\r\n\r\n");
+        e.Finish();
+        Check(s.Lines.Count == 3 && Joined(s) == "a\n\nb", "trailing blank rows dropped, inner blank kept", Joined(s));
+    }
+}
