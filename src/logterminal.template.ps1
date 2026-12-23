@@ -51,6 +51,17 @@
 .PARAMETER Height
     Override the height (rows) of the pseudo console. Default: current window height.
 
+.PARAMETER RawDump
+    Diagnostic: also write the raw, unprocessed byte stream received from the pseudo console
+    (escape codes included) to this file. Useful when reporting a logging problem.
+
+.PARAMETER AutoKeys
+    Text to type into the child process automatically, AutoKeysDelay seconds after start
+    (for unattended runs / tests, e.g. -AutoKeys 'N').
+
+.PARAMETER AutoKeysDelay
+    Seconds to wait before sending -AutoKeys. Default: 5.
+
 .EXAMPLE
     .\logterminal.ps1 mybatchfile.bat "C:\temp\mybatchfile.log" -rtf -html
     Runs mybatchfile.bat and writes C:\temp\mybatchfile.log, C:\temp\mybatchfile.html and
@@ -87,7 +98,10 @@ param(
     [switch]$Append,
     [switch]$KeepWrap,
     [int]$Width = 0,
-    [int]$Height = 0
+    [int]$Height = 0,
+    [string]$RawDump = '',
+    [string]$AutoKeys = '',
+    [int]$AutoKeysDelay = 5
 )
 
 Set-StrictMode -Version 2
@@ -216,6 +230,7 @@ try {
     Write-Verbose ("pseudo console size: {0}x{1}; log: {2}" -f $cols, $rows, $logFull)
 
     $session = New-Object LogTerminal.PtySession($cmdLine, $cwd, $emulator, $hostConsole, $cols, $rows)
+    if ($RawDump) { $session.SetRawDump($RawDump) }
     $hostConsole.EnableVtModes()
     if ($hostConsole.OutputIsConsole -and $Width -le 0 -and $Height -le 0) {
         # Scroll what is currently on screen into the scrollback and home the cursor, so that the
@@ -225,7 +240,13 @@ try {
     $session.Start()
 
     $lastFlush = [DateTime]::UtcNow
+    $autoKeysSent = ($AutoKeys -eq '')
     while (-not $session.WaitForExit(200)) {
+        if (-not $autoKeysSent -and ((Get-Date) - $startedAt).TotalSeconds -ge $AutoKeysDelay) {
+            # diagnostic / unattended use: type these keys into the child after the delay
+            $session.SendInput($AutoKeys)
+            $autoKeysSent = $true
+        }
         $c = 0; $r = 0; $dummy = 0
         if ($Width -le 0 -and $Height -le 0 -and $hostConsole.GetWindow([ref]$c, [ref]$r, [ref]$dummy)) {
             if ($c -ne $cols -or $r -ne $rows) {
@@ -240,6 +261,10 @@ try {
     }
     $exitCode = $session.Finish()
     $finished = $true
+    if ($session.ReaderError) {
+        Write-Host ''
+        Write-Host ("logterminal: output reader stopped with an error - {0}" -f $session.ReaderError.ToString()) -ForegroundColor Red
+    }
 }
 catch {
     Write-Host ''

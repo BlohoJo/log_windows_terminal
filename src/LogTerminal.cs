@@ -1251,6 +1251,7 @@ namespace LogTerminal
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         public struct STARTUPINFOEX { public STARTUPINFO StartupInfo; public IntPtr lpAttributeList; }
+        public const int STARTF_USESTDHANDLES = 0x00000100;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct PROCESS_INFORMATION { public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId; }
@@ -1430,6 +1431,13 @@ namespace LogTerminal
         private Exception _readerError;
         private long _bytesOut;
         private readonly object _emuLock = new object();
+        private FileStream _rawDump;
+
+        // Diagnostic: every byte received from the child is also appended to this file.
+        public void SetRawDump(string path)
+        {
+            _rawDump = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
+        }
 
         public PtySession(string cmdLine, string cwd, Emulator emu, HostConsole host, int cols, int rows)
         {
@@ -1470,6 +1478,11 @@ namespace LogTerminal
             Native.STARTUPINFOEX si = new Native.STARTUPINFOEX();
             si.StartupInfo.cb = Marshal.SizeOf(typeof(Native.STARTUPINFOEX));
             si.lpAttributeList = _attrList;
+            // STARTF_USESTDHANDLES with NULL handles: without it, when the parent's own stdin/stdout/
+            // stderr are redirected (not console handles) CreateProcess copies them into the child
+            // even with bInheritHandles=false, and the child's output bypasses the pseudo console.
+            si.StartupInfo.dwFlags = Native.STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = IntPtr.Zero; si.StartupInfo.hStdOutput = IntPtr.Zero; si.StartupInfo.hStdError = IntPtr.Zero;
             if (!Native.CreateProcessW(null, _cmdLine, IntPtr.Zero, IntPtr.Zero, false, Native.EXTENDED_STARTUPINFO_PRESENT, IntPtr.Zero, _cwd, ref si, out _pi))
                 ThrowWin32("CreateProcess");
 
@@ -1497,6 +1510,7 @@ namespace LogTerminal
                     int n;
                     if (!Native.ReadFile(_outRead, buf, buf.Length, out n, IntPtr.Zero) || n <= 0) break; // broken pipe = pty closed
                     _bytesOut += n;
+                    if (_rawDump != null) { try { _rawDump.Write(buf, 0, n); _rawDump.Flush(); } catch (Exception) { } }
                     _host.Write(buf, n);
                     lock (_emuLock)
                     {
@@ -1610,6 +1624,7 @@ namespace LogTerminal
             if (_input != null) { try { _input.Join(500); } catch (Exception) { } _input = null; }
             if (_inWrite != IntPtr.Zero) { Native.CloseHandle(_inWrite); _inWrite = IntPtr.Zero; }
             if (_outRead != IntPtr.Zero) { Native.CloseHandle(_outRead); _outRead = IntPtr.Zero; }
+            if (_rawDump != null) { try { _rawDump.Close(); } catch (Exception) { } _rawDump = null; }
             if (_attrList != IntPtr.Zero) { Native.DeleteProcThreadAttributeList(_attrList); Marshal.FreeHGlobal(_attrList); _attrList = IntPtr.Zero; }
             if (_pi.hThread != IntPtr.Zero) { Native.CloseHandle(_pi.hThread); _pi.hThread = IntPtr.Zero; }
             if (_pi.hProcess != IntPtr.Zero) { Native.CloseHandle(_pi.hProcess); _pi.hProcess = IntPtr.Zero; }
