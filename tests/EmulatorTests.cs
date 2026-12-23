@@ -89,6 +89,7 @@ public static class Tests
         TestLiveAppend();
         TestLiveAltScreen();
         TestLiveThrottleState();
+        TestNoLineBreaks();
 
         Console.WriteLine();
         Console.WriteLine(_passed + " passed, " + _failed + " failed");
@@ -569,5 +570,44 @@ public static class Tests
         e.FeedString("x");
         Check(e.FlushLive() && s.Provisionals == 1 && s.Flushes == 1, "dirty after feed", null);
         Check(!e.FlushLive() && s.Provisionals == 1, "clean again", null);
+    }
+
+    // -NoLineBreaks: ConPTY (Win10) sends a soft-wrapped line as "80 chars + CRLF"; join rows filled to the last column
+    static void TestNoLineBreaks()
+    {
+        Console.WriteLine("NoLineBreaks");
+        string first = "E:\\USER\\temp_ytdl>gallery-dl.exe -X \"E:\\USER\\temp_ytdl\\gdl_patches\" \"https://www"; // 80 chars
+        Check(first.Length == 80, "fixture is 80 cols (" + first.Length + ")", null);
+        string rest = ".deviantart.com/thetinydude1/art/4th-Of-July-Cookout-1352128104\" --no-skip";
+        string stream = first + "\r\n" + rest + "\r\nshort line\r\n\r\n" + first + "\r\n" + rest + "\r\n";
+        // default: what the screen shows (two rows)
+        MemSink s; Emulator e = Make(80, 5, true, out s);
+        e.FeedString(stream); e.Finish();
+        Eq(first + "\n" + rest + "\nshort line\n\n" + first + "\n" + rest, Joined(s), "default keeps the break (stream has no wrap info)");
+        // -NoLineBreaks: joined, both via scroll-off and via Finish
+        e = Make(80, 5, true, out s); e.JoinFullRows = true;
+        e.FeedString(stream); e.Finish();
+        Eq(first + rest + "\nshort line\n\n" + first + rest, Joined(s), "full rows joined with the next row");
+        // live snapshot joins too
+        e = Make(80, 10, true, out s); e.JoinFullRows = true;
+        e.FeedString(first + "\r\n" + rest);
+        e.FlushLive();
+        Eq(first + rest, string.Join("\n", s.LastProvisional.ToArray()), "provisional snapshot joined");
+        // a real auto-wrap (no CRLF) still joins; a 79-col line does not
+        e = Make(80, 5, true, out s); e.JoinFullRows = true;
+        e.FeedString(first + rest + "\r\n" + first.Substring(1) + "\r\nnext\r\n"); e.Finish();
+        Eq(first + rest + "\n" + first.Substring(1) + "\nnext", Joined(s), "auto-wrap joined, 79-col line not");
+        // documented side effect: a line exactly 80 wide is glued to the following line
+        e = Make(80, 5, true, out s); e.JoinFullRows = true;
+        e.FeedString(first + "\r\nnext\r\n"); e.Finish();
+        Eq(first + "next", Joined(s), "exactly-full line is joined (documented)");
+        // row filled with a wide char in the last two columns counts as full
+        e = Make(10, 3, true, out s); e.JoinFullRows = true;
+        e.FeedString("abcdefgh\u65e5\r\nij\r\n"); e.Finish();
+        Eq("abcdefgh\u65e5ij", Joined(s), "wide char at the edge");
+        // KeepWrap off => JoinFullRows irrelevant
+        e = Make(80, 5, false, out s); e.JoinFullRows = true;
+        e.FeedString(first + "\r\n" + rest + "\r\n"); e.Finish();
+        Eq(first + "\n" + rest, Joined(s), "no join when wrapped rows are kept");
     }
 }

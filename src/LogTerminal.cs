@@ -177,6 +177,20 @@ namespace LogTerminal
         private int _lastCp = -1;
         private List<ILineSink> _sinks = new List<ILineSink>();
         private bool _joinWrapped;
+        // -NoLineBreaks: also treat a row whose last column holds a character as continuing on the next
+        // row. Needed because ConPTY (Windows 10) sends a soft-wrapped line as text + CR LF, so the wrap
+        // flag is never set and there is nothing else to tell a wrapped line from one that just fits.
+        public bool JoinFullRows;
+
+        private bool Continues(Row r)
+        {
+            if (r.Wrapped) return true;
+            if (!JoinFullRows) return false;
+            Cell last = r.Cells[r.Cells.Length - 1];
+            if (last.Text != null && last.Text != " ") return true;
+            if (r.Cells.Length >= 2 && last.Wide == 2 && r.Cells[r.Cells.Length - 2].Text != null) return true; // wide char in the last two columns
+            return false;
+        }
         private List<Cell> _pending = new List<Cell>();
         private bool _dirty;
         private bool _liveDirty;
@@ -870,7 +884,7 @@ namespace LogTerminal
             if (_joinWrapped)
             {
                 _pending.AddRange(r.Cells);
-                if (r.Wrapped) return;
+                if (Continues(r)) return;
                 Cell[] line = _pending.ToArray();
                 _pending.Clear();
                 Emit(line);
@@ -953,7 +967,7 @@ namespace LogTerminal
                 if (_joinWrapped)
                 {
                     pend.AddRange(scr[y].Cells);
-                    if (scr[y].Wrapped) continue;
+                    if (Continues(scr[y])) continue;
                     res.Add(pend.ToArray());
                     pend.Clear();
                 }
