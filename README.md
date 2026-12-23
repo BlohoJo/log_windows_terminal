@@ -41,6 +41,7 @@ or with PowerShell 7: `pwsh -ExecutionPolicy Bypass -File .\logterminal.ps1 ...`
 | `-Html`             | Also write `<base>.html` (dark page, Windows Terminal "Campbell" colours). |
 | `-Rtf`              | Also write `<base>.rtf` (Consolas, text + background colours; opens in Word / WordPad / LibreOffice). |
 | `-Append`           | Append to existing output files instead of overwriting. |
+| `-NoHeader`         | Do not write the command line (`<current folder>><command you typed>`) as the first line of the files. |
 | `-KeepWrap`         | Write a line that wrapped on screen as several log lines (one per screen row) instead of joining it back into one long line. |
 | `-Width`, `-Height` | Force the size of the pseudo console (default: the current window size). |
 | `-RawDump <file>`   | Diagnostic: also save the raw byte stream from the pseudo console (escape codes included). Attach it when reporting a logging problem. |
@@ -87,16 +88,34 @@ garbage because of cursor movement and screen repaints. So instead:
    insert/delete, scroll regions, alternate screen, wrapping, UTF-8 split across reads, ...).
    ConPTY repaints the screen with cursor moves; the emulator turns that back into what is really
    shown.
-4. When a line **scrolls off the top** of the emulated screen it cannot change any more, so it is
-   written to the log (and `.html` / `.rtf`) immediately and flushed to disk. The files are also
-   flushed every second. Lines that are still on screen when the command ends are written then.
-   If the batch clears the screen (`cls`), what was visible is written first, so nothing you saw
-   is lost. Ctrl+Break / errors go through a `try/finally` that writes the remaining screen lines
-   and closes the files properly.
+4. **The files are written while the command runs.** When a line scrolls off the top of the
+   emulated screen it cannot change any more, so it is appended to the log (and `.html` / `.rtf`)
+   for good. The rows that are still on screen can still change (progress bars, prompts), so they
+   are written as a *provisional tail* after the committed lines, followed by the closing
+   `</pre></body></html>` / `}`; on the next update that tail is cut off and rewritten. Updates
+   happen at most every 250 ms while there is output (and at least once a second), and each one is
+   flushed to disk. So at any moment the `.log`, `.html` and `.rtf` hold the whole session up to
+   the last fraction of a second and are complete, valid files – a crash or a killed window loses
+   at most the last update. If the batch clears the screen (`cls`), what was visible is committed
+   first, so nothing you saw is lost.
+5. **Closing the window** (the X button), logging off or shutting down: Windows gives the process a
+   few seconds; a console control handler uses them to write the final screen and close the files
+   properly (PowerShell's `finally` does not run in that case). Ctrl+Break / errors go through a
+   `try/finally` that does the same.
+
+The first line of each file is the command line, the way a cmd prompt shows it, e.g.
+`E:\USER\test>.\logterminal.ps1 test_colors.bat .\result\test_colors.log -html -rtf`
+(when started with `pwsh -File` / `powershell -File` it shows that command line instead).
+Use `-NoHeader` to leave it out. With `-Append` every run gets its own header line.
 
 Before the command starts, the script scrolls the current window contents into the terminal's
 scrollback and starts at the top of a clean window – this is what keeps the absolute cursor
-positions that ConPTY emits in line with your window. Nothing is lost; scroll up to see it.
+positions that ConPTY emits in line with your window. It looks like `cls`, but it is only a scroll:
+nothing is erased; scroll up to see it.
+
+**After updating the script, open a new PowerShell window.** The compiled C# part stays loaded in
+a PowerShell session and cannot be replaced; the script detects an older loaded version and asks
+you to open a new window instead of silently running old code.
 
 ## Output formats
 
@@ -104,15 +123,14 @@ positions that ConPTY emits in line with your window. Nothing is lost; scroll up
   columns they occupied on screen. Lines that soft-wrapped in the window are joined back into one
   logical line (use `-KeepWrap` to keep the screen layout).
 * **.html** – one `<pre>` block on a dark background, `<span>` elements for foreground/background
-  colours (bold renders as the bright colour, like Windows Terminal). The header is written first
-  and lines are appended as they become final, so the file opens in a browser even while the run
+  colours (bold renders as the bright colour, like Windows Terminal). The file is a complete
+  document after every update, so it opens in a browser (refresh to see progress) while the run
   is in progress or after a crash.
 * **.rtf** – Consolas 9 pt, landscape, colour table with the 16 Campbell colours plus the xterm
   256-colour palette (24-bit colours are mapped to the nearest entry). Lines are padded to the
   terminal width with the dark background so the page looks like the terminal. Written
-  incrementally; the closing brace is added at the end. **If a run is interrupted hard (power
-  loss, terminal killed) the `.rtf` may lack its final `}` – open it in Notepad and add a `}` at
-  the very end.** The `.html` and `.log` need no repair.
+  incrementally and closed with `}` after every update, so it opens in Word/WordPad during the run
+  and after a crash.
 
 ## Limitations / notes
 

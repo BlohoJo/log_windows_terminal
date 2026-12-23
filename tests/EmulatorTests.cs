@@ -12,8 +12,16 @@ public sealed class MemSink : ILineSink
     public List<string> Lines = new List<string>();
     public int Flushes;
     public void OnLine(Cell[] cells, int count) { Lines.Add(TextSink.LineText(cells, count)); }
+    public int Provisionals;
+    public List<string> LastProvisional = new List<string>();
     public void Flush() { Flushes++; }
     public void Close() { }
+    public void WriteProvisional(List<Cell[]> lines)
+    {
+        Provisionals++;
+        LastProvisional.Clear();
+        foreach (Cell[] l in lines) LastProvisional.Add(TextSink.LineText(l, l.Length));
+    }
 }
 
 public static class Tests
@@ -75,6 +83,12 @@ public static class Tests
         TestCursorUpOverwrite();
         TestEraseWithBackground();
         TestFinishTrimsBlankRows();
+        TestLiveFilesDuringRun();
+        TestLiveNoDuplicates();
+        TestLiveHeaderLine();
+        TestLiveAppend();
+        TestLiveAltScreen();
+        TestLiveThrottleState();
 
         Console.WriteLine();
         Console.WriteLine(_passed + " passed, " + _failed + " failed");
@@ -422,5 +436,138 @@ public static class Tests
         PtySession.AppendWin32Key(sb, 0x4E, 49, 'N', true, 0x10, 1);
         PtySession.AppendWin32Key(sb, 0x4E, 49, 'N', false, 0x10, 0);
         Check(sb.ToString() == "\x1b[78;49;78;1;16;1_\x1b[78;49;78;0;16;1_", "win32 key record format", sb.ToString());
+    }
+
+    static string ReadShared(string path)
+    {
+        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (StreamReader r = new StreamReader(fs, Encoding.UTF8)) return r.ReadToEnd();
+    }
+
+    static int RtfBraceBalance(string r)
+    {
+        int bal = 0; bool esc = false;
+        foreach (char c in r) { if (esc) { esc = false; continue; } if (c == '\\') esc = true; else if (c == '{') bal++; else if (c == '}') bal--; }
+        return bal;
+    }
+
+    // live writing: the files hold the screen and are valid documents while the child still runs
+    static void TestLiveFilesDuringRun()
+    {
+        Console.WriteLine("LiveFilesDuringRun");
+        string html = Path.Combine(_tmp, "l.html"), rtf = Path.Combine(_tmp, "l.rtf"), log = Path.Combine(_tmp, "l.log");
+        Emulator e = new Emulator(40, 10, true);
+        e.AddSink(new TextSink(log, false));
+        e.AddSink(new HtmlSink(html, false, "t"));
+        e.AddSink(new RtfSink(rtf, false, 40));
+        e.FeedString("\x1b[31mline one\x1b[0m\r\nline two\r\nprogress 10%");
+        Check(e.FlushLive(), "FlushLive wrote", null);
+        string l = ReadShared(log), h = ReadShared(html), r = ReadShared(rtf);
+        Eq("line one\r\nline two\r\nprogress 10%\r\n", l, "log holds on-screen rows mid-run");
+        Check(h.TrimEnd().EndsWith("</pre></body></html>") && h.Contains("line two\n"), "html complete mid-run", h);
+        Check(r.Contains("line two") && r.TrimEnd().EndsWith("}") && RtfBraceBalance(r) == 0, "rtf complete mid-run", r);
+        Check(!e.FlushLive(), "no rewrite when nothing changed", null);
+        e.FeedString("\rprogress 90%\r\nline four\r\n");
+        e.FlushLive();
+        Eq("line one\r\nline two\r\nprogress 90%\r\nline four\r\n", ReadShared(log), "provisional row rewritten, not duplicated");
+        e.Finish(); e.CloseSinks();
+        l = File.ReadAllText(log); h = File.ReadAllText(html); r = File.ReadAllText(rtf);
+        Eq("line one\r\nline two\r\nprogress 90%\r\nline four\r\n", l, "final log");
+        Check(Regex.Matches(h, "</html>").Count == 1 && Regex.Matches(h, "line four").Count == 1, "html single footer after close", h);
+        Check(RtfBraceBalance(r) == 0 && Regex.Matches(r, "line four").Count == 1, "rtf balanced after close", r);
+    }
+
+    // a session with live flushes after every chunk gives the same files as one without
+    static void TestLiveNoDuplicates()
+    {
+        Console.WriteLine("LiveNoDuplicates");
+        string[] chunks = {
+            "a1\r\na2\r\na3\r\n", "a4 partial", " rest\r\n\x1b[32mgreen\x1b[0m\r\n",
+            "b1\r\nb2\r\nb3\r\nb4\r\nb5\r\n", "\x1b[2J\x1b[Hafter cls\r\n", "wrap-wrap-wrap-wrap-wrap-wrap\r\n",
+            "\x1b[?1049halt screen\r\n", "\x1b[?1049lback\r\n", "c1\r\nc2"
+        };
+        string[] outs = new string[4];
+        for (int mode = 0; mode < 2; mode++)
+        {
+            string log = Path.Combine(_tmp, "nd" + mode + ".log"), html = Path.Combine(_tmp, "nd" + mode + ".html"), rtf = Path.Combine(_tmp, "nd" + mode + ".rtf");
+            Emulator e = new Emulator(12, 4, true);
+            e.AddSink(new TextSink(log, false));
+            e.AddSink(new HtmlSink(html, false, "t"));
+            e.AddSink(new RtfSink(rtf, false, 12));
+            foreach (string c in chunks) { e.FeedString(c); if (mode == 1) e.FlushLive(); }
+            e.Finish(); e.CloseSinks();
+            if (mode == 0) { outs[0] = File.ReadAllText(log); outs[1] = File.ReadAllText(html) + "\0" + File.ReadAllText(rtf); }
+            else { outs[2] = File.ReadAllText(log); outs[3] = File.ReadAllText(html) + "\0" + File.ReadAllText(rtf); }
+        }
+        Eq(outs[0], outs[2], "log identical with and without live flushes");
+        Check(outs[1] == outs[3], "html/rtf identical with and without live flushes", null);
+    }
+
+    // header line comes first and is not affected by provisional rewrites
+    static void TestLiveHeaderLine()
+    {
+        Console.WriteLine("LiveHeaderLine");
+        string log = Path.Combine(_tmp, "hd.log"), html = Path.Combine(_tmp, "hd.html");
+        Emulator e = new Emulator(30, 5, true);
+        e.AddSink(new TextSink(log, false));
+        e.AddSink(new HtmlSink(html, false, "t"));
+        e.WriteText("E:\\USER\\test>.\\logterminal.ps1 test_colors.bat <x> -html");
+        e.FlushLive();
+        Eq("E:\\USER\\test>.\\logterminal.ps1 test_colors.bat <x> -html\r\n", ReadShared(log), "header written before the child starts");
+        e.FeedString("out1\r\nout2");
+        e.FlushLive();
+        e.FeedString("\r\nout3\r\n");
+        e.Finish(); e.CloseSinks();
+        Eq("E:\\USER\\test>.\\logterminal.ps1 test_colors.bat <x> -html\r\nout1\r\nout2\r\nout3\r\n", File.ReadAllText(log), "header then output");
+        Check(File.ReadAllText(html).Contains("test_colors.bat &lt;x&gt; -html\nout1\n"), "html header escaped", null);
+        Check(e.LineCount == 3, "header not counted in LineCount (" + e.LineCount + ")", null);
+    }
+
+    // -Append with live writing: earlier run kept, single html/rtf footer
+    static void TestLiveAppend()
+    {
+        Console.WriteLine("LiveAppend");
+        string html = Path.Combine(_tmp, "la.html"), rtf = Path.Combine(_tmp, "la.rtf"), log = Path.Combine(_tmp, "la.log");
+        for (int run = 0; run < 2; run++)
+        {
+            Emulator e = new Emulator(20, 3, true);
+            e.AddSink(new TextSink(log, run > 0));
+            e.AddSink(new HtmlSink(html, run > 0, "t"));
+            e.AddSink(new RtfSink(rtf, run > 0, 20));
+            e.FeedString("run " + run + "\r\n");
+            e.FlushLive();
+            if (run == 1)
+            {
+                string mid = ReadShared(html);
+                Check(mid.Contains("run 0\n") && mid.Contains("run 1\n") && Regex.Matches(mid, "</html>").Count == 1, "appended html valid mid-run", mid);
+            }
+            e.FeedString("more " + run + "\r\n");
+            e.Finish(); e.CloseSinks();
+        }
+        string h = File.ReadAllText(html), r = File.ReadAllText(rtf), l = File.ReadAllText(log);
+        Eq("run 0\r\nmore 0\r\nrun 1\r\nmore 1\r\n", l, "log appended");
+        Check(Regex.Matches(h, "</html>").Count == 1 && Regex.Matches(h, "<!DOCTYPE").Count == 1, "html single header/footer", h);
+        Check(RtfBraceBalance(r) == 0 && Regex.Matches(r, "\\{\\\\rtf1").Count == 1, "rtf single header, balanced", r);
+    }
+
+    // snapshot while in the alternate screen: alt content, then main content (as Finish would write)
+    static void TestLiveAltScreen()
+    {
+        Console.WriteLine("LiveAltScreen");
+        MemSink s; Emulator e = Make(20, 4, true, out s);
+        e.FeedString("main1\r\n\x1b[?1049hALT\r\n");
+        e.FlushLive();
+        Eq("ALT\nmain1", string.Join("\n", s.LastProvisional.ToArray()), "alt snapshot");
+        Eq("", Joined(s), "nothing committed yet");
+    }
+
+    static void TestLiveThrottleState()
+    {
+        Console.WriteLine("LiveThrottleState");
+        MemSink s; Emulator e = Make(20, 4, true, out s);
+        Check(!e.FlushLive(), "clean emulator: no flush", null);
+        e.FeedString("x");
+        Check(e.FlushLive() && s.Provisionals == 1 && s.Flushes == 1, "dirty after feed", null);
+        Check(!e.FlushLive() && s.Provisionals == 1, "clean again", null);
     }
 }

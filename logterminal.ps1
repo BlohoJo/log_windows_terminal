@@ -11,8 +11,10 @@
     The raw output stream is passed straight through to the terminal you are sitting in, so you
     see everything live. The same stream is fed to a built-in terminal emulator that keeps track
     of the screen. Whenever a line scrolls off the top of the (emulated) screen it is final and is
-    written to the log immediately. That is how progress bars that redraw themselves with CR or
+    appended to the log for good. That is how progress bars that redraw themselves with CR or
     cursor movement end up in the log as the final text only - no duplicates, no escape codes.
+    The rows that are still on screen are written too, as a "provisional" end of the file that is
+    rewritten (up to 4 times per second, at least once per second) until they become final.
 
     Keyboard input is forwarded to the child, so "pause", "set /p", "choice" and Ctrl+C work as in
     a normal cmd window.
@@ -21,9 +23,18 @@
       <LogPath>            plain text, UTF-8, one line per displayed line, trailing spaces removed
       <base>.html          (with -Html) dark page, Windows Terminal "Campbell" colours
       <base>.rtf           (with -Rtf)  Consolas, text and background colours (Word / WordPad)
-    where <base> is LogPath without its extension. All files are written incrementally and
-    flushed to disk as lines become final (and at least once per second), so a crash or a killed
-    terminal loses at most the lines that were still visible on screen.
+    where <base> is LogPath without its extension. All files are written while the command runs
+    and flushed to disk at least once per second. At every flush each file holds everything shown
+    so far and is complete (the .html / .rtf closing tags are always present), so a crash, Ctrl+C
+    or a killed process loses at most the last second. When the console window is closed, the
+    script uses the few seconds Windows allows to write the final screen and close the files.
+
+    The first line of each file is the command as typed, prompt style
+    (e.g. "E:\USER\test>.\logterminal.ps1 test_colors.bat .\result\test_colors.log -html -rtf").
+    Use -NoHeader to leave it out.
+
+    When the script starts, the current window content is scrolled up into the scrollback (it is
+    not erased) so the pseudo console's cursor positions line up with the window.
 
 .PARAMETER Command
     Batch file or command line to run (executed as: cmd.exe /s /c "<Command>").
@@ -40,6 +51,9 @@
 
 .PARAMETER Append
     Append to existing output files instead of overwriting them.
+
+.PARAMETER NoHeader
+    Do not write the "<current folder>><command line>" header line at the top of the output files.
 
 .PARAMETER KeepWrap
     By default a long line that wraps in the terminal is written to the log as one long line.
@@ -101,6 +115,7 @@ param(
     [switch]$Rtf,
     [switch]$Append,
     [switch]$KeepWrap,
+    [switch]$NoHeader,
     [int]$Width = 0,
     [int]$Height = 0,
     [string]$RawDump = '',
@@ -112,9 +127,20 @@ param(
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 
+# The command as typed, for the header line of the output files. $MyInvocation.Line is empty when the
+# script was started with "powershell -File ..."; the process command line is used then.
+$invocationText = ''
+try { $invocationText = [string]$MyInvocation.Line } catch { }
+if ([string]::IsNullOrWhiteSpace($invocationText)) {
+    $invocationText = [Environment]::CommandLine
+    # "C:\Program Files\PowerShell\7\pwsh.exe" -File ...  ->  pwsh -File ...
+    $invocationText = $invocationText -replace '^\s*"?(?:[^"]*\\)?((?:pwsh|powershell)(?:_ise)?)(?:\.exe)?"?', '$1'
+}
+$invocationText = $invocationText.Trim()
+
 function Show-Usage {
     Write-Host ''
-    Write-Host 'Usage:  .\logterminal.ps1 <command or batch file> <logfile> [-Html] [-Rtf] [-Append] [-KeepWrap]'
+    Write-Host 'Usage:  .\logterminal.ps1 <command or batch file> <logfile> [-Html] [-Rtf] [-Append] [-KeepWrap] [-NoHeader]'
     Write-Host 'Example: .\logterminal.ps1 mybatchfile.bat "C:\temp\mybatchfile.log" -rtf -html'
     Write-Host 'Help:    Get-Help .\logterminal.ps1 -Full'
     Write-Host ''
@@ -146,6 +172,12 @@ using System.Threading;
 
 namespace LogTerminal
 {
+    // Lets the script detect that an older build of these types is already loaded in this PowerShell session.
+    public static class BuildInfo
+    {
+        public const string Id = "9d6508257d89";
+    }
+
     // ------------------------------------------------------------------
     // Screen model
     // ------------------------------------------------------------------
@@ -194,6 +226,8 @@ namespace LogTerminal
     public interface ILineSink
     {
         void OnLine(Cell[] cells, int count);
+        // Rows that are still on screen (they can change): replaces the previous provisional tail.
+        void WriteProvisional(List<Cell[]> lines);
         void Flush();
         void Close();
     }
@@ -309,6 +343,7 @@ namespace LogTerminal
         private bool _joinWrapped;
         private List<Cell> _pending = new List<Cell>();
         private bool _dirty;
+        private bool _liveDirty;
         private long _lineCount;
 
         public Emulator(int cols, int rows, bool joinWrapped)
@@ -339,6 +374,7 @@ namespace LogTerminal
         public void Feed(byte[] data, int offset, int count)
         {
             if (count <= 0) return;
+            _liveDirty = true;
             int need = _decoder.GetCharCount(data, offset, count, false);
             if (need > _charBuf.Length) _charBuf = new char[need + 16];
             int n = _decoder.GetChars(data, offset, count, _charBuf, 0, false);
@@ -943,6 +979,7 @@ namespace LogTerminal
             if (rows < 1) rows = 1;
             if (cols == _cols && rows == _rows) return;
             _wrapPending = false;
+            _liveDirty = true;
             if (_inAlt) { ResizeScreen(ref _mainScreen, cols, rows, false); ResizeScreen(ref _screen, cols, rows, false); }
             else ResizeScreen(ref _screen, cols, rows, true);
             _cols = cols; _rows = rows;
@@ -1025,6 +1062,7 @@ namespace LogTerminal
         // Called once at the end of the session: writes what is still on screen.
         public void Finish()
         {
+            _liveDirty = true;
             if (_inAlt) LeaveAlt(false);
             FinalizeVisible();
             for (int y = 0; y < _rows; y++) _screen[y].Fill(0, _cols, -1, -1);
@@ -1038,6 +1076,86 @@ namespace LogTerminal
             _dirty = false;
             for (int i = 0; i < _sinks.Count; i++) _sinks[i].Flush();
             return true;
+        }
+
+        // Writes the current screen (rows that have not scrolled out yet) to the sinks as a provisional
+        // tail and flushes everything to disk, so the files always hold the whole session so far.
+        // Called periodically while the child runs. Returns true if anything was written.
+        public bool FlushLive()
+        {
+            if (!_liveDirty && !_dirty) return false;
+            if (_liveDirty)
+            {
+                List<Cell[]> lines = SnapshotLive();
+                for (int i = 0; i < _sinks.Count; i++) _sinks[i].WriteProvisional(lines);
+                _liveDirty = false;
+            }
+            _dirty = false;
+            for (int i = 0; i < _sinks.Count; i++) _sinks[i].Flush();
+            return true;
+        }
+
+        // The lines Finish() would write right now, without changing any state.
+        public List<Cell[]> SnapshotLive()
+        {
+            List<Cell[]> res = new List<Cell[]>();
+            List<Cell> pend = new List<Cell>(_pending);
+            if (_inAlt) SnapshotScreen(_screen, pend, res);
+            SnapshotScreen(_inAlt ? _mainScreen : _screen, pend, res);
+            return res;
+        }
+
+        private void SnapshotScreen(Row[] scr, List<Cell> pend, List<Cell[]> res)
+        {
+            int last = -1;
+            if (scr != null)
+            {
+                for (int y = scr.Length - 1; y >= 0; y--) { if (!scr[y].IsBlank()) { last = y; break; } }
+            }
+            for (int y = 0; y <= last; y++)
+            {
+                if (_joinWrapped)
+                {
+                    pend.AddRange(scr[y].Cells);
+                    if (scr[y].Wrapped) continue;
+                    res.Add(pend.ToArray());
+                    pend.Clear();
+                }
+                else res.Add((Cell[])scr[y].Cells.Clone());
+            }
+            if (pend.Count > 0) { res.Add(pend.ToArray()); pend.Clear(); }
+        }
+
+        // Writes a plain text line (default colours) to the sinks, e.g. the command header.
+        // Not counted in LineCount.
+        public void WriteText(string text)
+        {
+            string[] parts = (text ?? "").Replace("\r\n", "\n").Split('\n');
+            for (int p = 0; p < parts.Length; p++)
+            {
+                Cell[] cells = TextCells(parts[p]);
+                for (int i = 0; i < _sinks.Count; i++) _sinks[i].OnLine(cells, cells.Length);
+            }
+            _dirty = true;
+            _liveDirty = true;
+        }
+
+        public static Cell[] TextCells(string text)
+        {
+            List<Cell> list = new List<Cell>(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                Cell c = new Cell(); c.Fg = -1; c.Bg = -1;
+                char ch = text[i];
+                if (ch < 0x20) ch = ' ';
+                if (char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                {
+                    c.Text = text.Substring(i, 2); i++;
+                }
+                else c.Text = (ch == ' ') ? null : ch.ToString();
+                list.Add(c);
+            }
+            return list.ToArray();
         }
 
         public void CloseSinks()
@@ -1109,11 +1227,58 @@ namespace LogTerminal
         }
     }
 
-    public sealed class TextSink : ILineSink
+    // Base of the file sinks. Lines that have left the screen are committed: they are only ever appended.
+    // Rows still on screen can still change, so they are written as a provisional tail, followed by the
+    // file's footer; the tail is cut off and rewritten on the next update. Every flush therefore leaves a
+    // complete, valid file on disk that is at most one flush interval behind the terminal.
+    public abstract class FileSink : ILineSink
     {
-        private FileStream _fs;
-        private StreamWriter _w;
+        protected FileStream _fs;
+        protected StreamWriter _w;
+        private long _committedLength = -1; // file length without the provisional tail; -1 = no tail written
 
+        protected abstract string FormatLine(Cell[] cells, int count); // including the line break
+        protected virtual string FooterText { get { return null; } }     // closing markup, including the line break
+
+        private void DropProvisional()
+        {
+            if (_committedLength < 0) return;
+            _w.Flush();
+            _fs.SetLength(_committedLength);
+            _fs.Seek(0, SeekOrigin.End);
+            _committedLength = -1;
+        }
+
+        public void OnLine(Cell[] cells, int count) { DropProvisional(); _w.Write(FormatLine(cells, count)); }
+
+        public void WriteProvisional(List<Cell[]> lines)
+        {
+            DropProvisional();
+            _w.Flush();
+            long committed = _fs.Position;
+            for (int i = 0; i < lines.Count; i++) _w.Write(FormatLine(lines[i], lines[i].Length));
+            string footer = FooterText;
+            if (footer != null) _w.Write(footer);
+            _committedLength = committed;
+        }
+
+        public void Flush() { _w.Flush(); _fs.Flush(true); }
+
+        public void Close()
+        {
+            try
+            {
+                DropProvisional();
+                string footer = FooterText;
+                if (footer != null) _w.Write(footer);
+                _w.Flush();
+            }
+            finally { _w.Close(); }
+        }
+    }
+
+    public sealed class TextSink : FileSink
+    {
         public TextSink(string path, bool append)
         {
             _fs = FileUtil.Open(path, append);
@@ -1136,16 +1301,13 @@ namespace LogTerminal
             return sb.ToString();
         }
 
-        public void OnLine(Cell[] cells, int count) { _w.WriteLine(LineText(cells, count)); }
-        public void Flush() { _w.Flush(); _fs.Flush(true); }
-        public void Close() { try { _w.Flush(); } finally { _w.Close(); } }
+        protected override string FormatLine(Cell[] cells, int count) { return LineText(cells, count) + "\r\n"; }
     }
 
-    public sealed class HtmlSink : ILineSink
+    public sealed class HtmlSink : FileSink
     {
         private const string Footer = "</pre></body></html>";
-        private FileStream _fs;
-        private StreamWriter _w;
+        protected override string FooterText { get { return Footer + "\n"; } }
 
         public HtmlSink(string path, bool append, string title)
         {
@@ -1180,7 +1342,7 @@ namespace LogTerminal
             return sb.ToString();
         }
 
-        public void OnLine(Cell[] cells, int count)
+        protected override string FormatLine(Cell[] cells, int count)
         {
             // trim trailing cells that show nothing (blank, no background)
             int end = count;
@@ -1214,7 +1376,8 @@ namespace LogTerminal
                 else run.Append(Escape(c.Text));
             }
             FlushRun(sb, run, curStyle, curCls);
-            _w.WriteLine(sb.ToString());
+            sb.Append('\n');
+            return sb.ToString();
         }
 
         private static void FlushRun(StringBuilder sb, StringBuilder run, string style, string cls)
@@ -1232,20 +1395,12 @@ namespace LogTerminal
             run.Length = 0;
         }
 
-        public void Flush() { _w.Flush(); _fs.Flush(true); }
-
-        public void Close()
-        {
-            try { _w.Write(Footer); _w.Write("\n"); _w.Flush(); }
-            finally { _w.Close(); }
-        }
     }
 
-    public sealed class RtfSink : ILineSink
+    public sealed class RtfSink : FileSink
     {
-        private FileStream _fs;
-        private StreamWriter _w;
         private int _padCols;
+        protected override string FooterText { get { return "}\r\n"; } }
 
         public RtfSink(string path, bool append, int padCols)
         {
@@ -1298,7 +1453,7 @@ namespace LogTerminal
             }
         }
 
-        public void OnLine(Cell[] cells, int count)
+        protected override string FormatLine(Cell[] cells, int count)
         {
             StringBuilder sb = new StringBuilder();
             int end = count;
@@ -1345,16 +1500,8 @@ namespace LogTerminal
             {
                 sb.Append("\\plain\\f0\\fs18\\cf8\\highlight1 ");
             }
-            sb.Append("\\par");
-            _w.WriteLine(sb.ToString());
-        }
-
-        public void Flush() { _w.Flush(); _fs.Flush(true); }
-
-        public void Close()
-        {
-            try { _w.Write("}"); _w.WriteLine(); _w.Flush(); }
-            finally { _w.Close(); }
+            sb.Append("\\par\r\n");
+            return sb.ToString();
         }
     }
 
@@ -1420,6 +1567,9 @@ namespace LogTerminal
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern short VkKeyScanW(char ch);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);
+        public delegate bool ConsoleCtrlDelegate(uint ctrlType);
+        public const uint CTRL_C_EVENT = 0, CTRL_BREAK_EVENT = 1, CTRL_CLOSE_EVENT = 2, CTRL_LOGOFF_EVENT = 5, CTRL_SHUTDOWN_EVENT = 6;
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate handler, bool add);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr h, out uint mode);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr h, uint mode);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleScreenBufferInfo(IntPtr h, out CONSOLE_SCREEN_BUFFER_INFO info);
@@ -1664,7 +1814,13 @@ namespace LogTerminal
                     lock (_emuLock)
                     {
                         _emu.Feed(buf, 0, n);
-                        _emu.FlushIfDirty();
+                        // keep the files current while output streams in (at most 4 rewrites per second)
+                        int now = Environment.TickCount;
+                        if (unchecked(now - _lastLiveFlush) >= 250)
+                        {
+                            _lastLiveFlush = now;
+                            try { _emu.FlushLive(); } catch (Exception) { } // a file problem must not stop the live display
+                        }
                     }
                 }
             }
@@ -1782,9 +1938,56 @@ namespace LogTerminal
             return Native.WaitForSingleObject(_pi.hProcess, (uint)ms) == Native.WAIT_OBJECT_0;
         }
 
+        private int _lastLiveFlush = Environment.TickCount;
+
+        // Writes committed lines plus the current screen to the files and flushes them to disk.
         public void Flush()
         {
-            lock (_emuLock) { _emu.FlushIfDirty(); }
+            lock (_emuLock) { _lastLiveFlush = Environment.TickCount; try { _emu.FlushLive(); } catch (Exception) { } }
+        }
+
+        // When the console window is closed (or the user logs off / shuts down), Windows gives the process a
+        // few seconds before killing it, and PowerShell's finally block does not run. This handler uses that
+        // time to write what is on screen and close the files properly. Ctrl+C / Ctrl+Break are passed on.
+        private Native.ConsoleCtrlDelegate _ctrlHandler;
+        private static readonly List<Native.ConsoleCtrlDelegate> s_ctrlHandlers = new List<Native.ConsoleCtrlDelegate>(); // keeps delegates alive
+        private bool _closedByCtrl;
+        public bool ClosedByConsoleEvent { get { return _closedByCtrl; } }
+
+        public void InstallCloseHandler()
+        {
+            if (_ctrlHandler != null) return;
+            _ctrlHandler = new Native.ConsoleCtrlDelegate(OnConsoleCtrl);
+            lock (s_ctrlHandlers) { s_ctrlHandlers.Add(_ctrlHandler); }
+            Native.SetConsoleCtrlHandler(_ctrlHandler, true);
+        }
+
+        private void RemoveCloseHandler()
+        {
+            if (_ctrlHandler == null) return;
+            try { Native.SetConsoleCtrlHandler(_ctrlHandler, false); } catch (Exception) { }
+            _ctrlHandler = null; // stays referenced in s_ctrlHandlers in case a call is in flight
+        }
+
+        private bool OnConsoleCtrl(uint ctrlType)
+        {
+            if (ctrlType != Native.CTRL_CLOSE_EVENT && ctrlType != Native.CTRL_LOGOFF_EVENT && ctrlType != Native.CTRL_SHUTDOWN_EVENT)
+                return false;
+            bool taken = false;
+            try
+            {
+                Monitor.TryEnter(_emuLock, 2000, ref taken);
+                if (taken)
+                {
+                    _closedByCtrl = true;
+                    try { _emu.Finish(); } catch (Exception) { }
+                    try { _emu.FlushIfDirty(); } catch (Exception) { }
+                    try { _emu.CloseSinks(); } catch (Exception) { }
+                }
+            }
+            catch (Exception) { }
+            finally { if (taken) Monitor.Exit(_emuLock); }
+            return true;
         }
 
         // Shut the pseudo console down and drain remaining output. Returns the child's exit code.
@@ -1822,6 +2025,7 @@ namespace LogTerminal
         public void Dispose()
         {
             try { _stopInput = true; } catch (Exception) { }
+            RemoveCloseHandler();
             try { if (_hPC != IntPtr.Zero) Finish(); } catch (Exception) { }
             if (_input != null) { try { _input.Join(500); } catch (Exception) { } _input = null; }
             if (_inWrite != IntPtr.Zero) { Native.CloseHandle(_inWrite); _inWrite = IntPtr.Zero; }
@@ -1835,6 +2039,12 @@ namespace LogTerminal
 }
 '@
 
+if (('LogTerminal.PtySession' -as [type]) -and -not (('LogTerminal.BuildInfo' -as [type]) -and [LogTerminal.BuildInfo]::Id -eq '9d6508257d89')) {
+    # .NET cannot unload types: an older version of this script already ran in this PowerShell window
+    Write-Host 'logterminal: an older version of logterminal.ps1 was already loaded in this PowerShell session.' -ForegroundColor Red
+    Write-Host '             Open a new PowerShell window (or tab) and run the script again.' -ForegroundColor Red
+    exit 3
+}
 if (-not ('LogTerminal.PtySession' -as [type])) {
     try {
         Add-Type -TypeDefinition $LogTerminalSource -Language CSharp -ErrorAction Stop
@@ -1928,6 +2138,12 @@ try {
         exit 3
     }
 
+    if (-not $NoHeader) {
+        $emulator.WriteText($cwd + '>' + $invocationText)
+    }
+    # create the files on disk right away (header, or empty files)
+    [void]$emulator.FlushLive()
+
     Write-Verbose ("pseudo console size: {0}x{1}; log: {2}" -f $cols, $rows, $logFull)
 
     $session = New-Object LogTerminal.PtySession($cmdLine, $cwd, $emulator, $hostConsole, $cols, $rows)
@@ -1939,6 +2155,10 @@ try {
         $hostConsole.Write("`r" + ("`n" * $rows) + $ESC + '[H')
     }
     $session.Start()
+    if ($hostConsole.InputIsConsole -or $hostConsole.OutputIsConsole) {
+        # closing the window skips the finally block below; this writes and closes the files instead
+        try { $session.InstallCloseHandler() } catch { Write-Verbose ("close handler not installed: " + $_.Exception.Message) }
+    }
 
     $lastFlush = [DateTime]::UtcNow
     $autoKeysSent = ($AutoKeys -eq '')

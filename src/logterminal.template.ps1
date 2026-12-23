@@ -11,8 +11,10 @@
     The raw output stream is passed straight through to the terminal you are sitting in, so you
     see everything live. The same stream is fed to a built-in terminal emulator that keeps track
     of the screen. Whenever a line scrolls off the top of the (emulated) screen it is final and is
-    written to the log immediately. That is how progress bars that redraw themselves with CR or
+    appended to the log for good. That is how progress bars that redraw themselves with CR or
     cursor movement end up in the log as the final text only - no duplicates, no escape codes.
+    The rows that are still on screen are written too, as a "provisional" end of the file that is
+    rewritten (up to 4 times per second, at least once per second) until they become final.
 
     Keyboard input is forwarded to the child, so "pause", "set /p", "choice" and Ctrl+C work as in
     a normal cmd window.
@@ -21,9 +23,18 @@
       <LogPath>            plain text, UTF-8, one line per displayed line, trailing spaces removed
       <base>.html          (with -Html) dark page, Windows Terminal "Campbell" colours
       <base>.rtf           (with -Rtf)  Consolas, text and background colours (Word / WordPad)
-    where <base> is LogPath without its extension. All files are written incrementally and
-    flushed to disk as lines become final (and at least once per second), so a crash or a killed
-    terminal loses at most the lines that were still visible on screen.
+    where <base> is LogPath without its extension. All files are written while the command runs
+    and flushed to disk at least once per second. At every flush each file holds everything shown
+    so far and is complete (the .html / .rtf closing tags are always present), so a crash, Ctrl+C
+    or a killed process loses at most the last second. When the console window is closed, the
+    script uses the few seconds Windows allows to write the final screen and close the files.
+
+    The first line of each file is the command as typed, prompt style
+    (e.g. "E:\USER\test>.\logterminal.ps1 test_colors.bat .\result\test_colors.log -html -rtf").
+    Use -NoHeader to leave it out.
+
+    When the script starts, the current window content is scrolled up into the scrollback (it is
+    not erased) so the pseudo console's cursor positions line up with the window.
 
 .PARAMETER Command
     Batch file or command line to run (executed as: cmd.exe /s /c "<Command>").
@@ -40,6 +51,9 @@
 
 .PARAMETER Append
     Append to existing output files instead of overwriting them.
+
+.PARAMETER NoHeader
+    Do not write the "<current folder>><command line>" header line at the top of the output files.
 
 .PARAMETER KeepWrap
     By default a long line that wraps in the terminal is written to the log as one long line.
@@ -101,6 +115,7 @@ param(
     [switch]$Rtf,
     [switch]$Append,
     [switch]$KeepWrap,
+    [switch]$NoHeader,
     [int]$Width = 0,
     [int]$Height = 0,
     [string]$RawDump = '',
@@ -112,9 +127,20 @@ param(
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 
+# The command as typed, for the header line of the output files. $MyInvocation.Line is empty when the
+# script was started with "powershell -File ..."; the process command line is used then.
+$invocationText = ''
+try { $invocationText = [string]$MyInvocation.Line } catch { }
+if ([string]::IsNullOrWhiteSpace($invocationText)) {
+    $invocationText = [Environment]::CommandLine
+    # "C:\Program Files\PowerShell\7\pwsh.exe" -File ...  ->  pwsh -File ...
+    $invocationText = $invocationText -replace '^\s*"?(?:[^"]*\\)?((?:pwsh|powershell)(?:_ise)?)(?:\.exe)?"?', '$1'
+}
+$invocationText = $invocationText.Trim()
+
 function Show-Usage {
     Write-Host ''
-    Write-Host 'Usage:  .\logterminal.ps1 <command or batch file> <logfile> [-Html] [-Rtf] [-Append] [-KeepWrap]'
+    Write-Host 'Usage:  .\logterminal.ps1 <command or batch file> <logfile> [-Html] [-Rtf] [-Append] [-KeepWrap] [-NoHeader]'
     Write-Host 'Example: .\logterminal.ps1 mybatchfile.bat "C:\temp\mybatchfile.log" -rtf -html'
     Write-Host 'Help:    Get-Help .\logterminal.ps1 -Full'
     Write-Host ''
@@ -139,6 +165,12 @@ $LogTerminalSource = @'
 __CSHARP__
 '@
 
+if (('LogTerminal.PtySession' -as [type]) -and -not (('LogTerminal.BuildInfo' -as [type]) -and [LogTerminal.BuildInfo]::Id -eq '__BUILD_ID__')) {
+    # .NET cannot unload types: an older version of this script already ran in this PowerShell window
+    Write-Host 'logterminal: an older version of logterminal.ps1 was already loaded in this PowerShell session.' -ForegroundColor Red
+    Write-Host '             Open a new PowerShell window (or tab) and run the script again.' -ForegroundColor Red
+    exit 3
+}
 if (-not ('LogTerminal.PtySession' -as [type])) {
     try {
         Add-Type -TypeDefinition $LogTerminalSource -Language CSharp -ErrorAction Stop
@@ -232,6 +264,12 @@ try {
         exit 3
     }
 
+    if (-not $NoHeader) {
+        $emulator.WriteText($cwd + '>' + $invocationText)
+    }
+    # create the files on disk right away (header, or empty files)
+    [void]$emulator.FlushLive()
+
     Write-Verbose ("pseudo console size: {0}x{1}; log: {2}" -f $cols, $rows, $logFull)
 
     $session = New-Object LogTerminal.PtySession($cmdLine, $cwd, $emulator, $hostConsole, $cols, $rows)
@@ -243,6 +281,10 @@ try {
         $hostConsole.Write("`r" + ("`n" * $rows) + $ESC + '[H')
     }
     $session.Start()
+    if ($hostConsole.InputIsConsole -or $hostConsole.OutputIsConsole) {
+        # closing the window skips the finally block below; this writes and closes the files instead
+        try { $session.InstallCloseHandler() } catch { Write-Verbose ("close handler not installed: " + $_.Exception.Message) }
+    }
 
     $lastFlush = [DateTime]::UtcNow
     $autoKeysSent = ($AutoKeys -eq '')
