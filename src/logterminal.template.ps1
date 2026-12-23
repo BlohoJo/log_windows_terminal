@@ -1,0 +1,287 @@
+<#
+.SYNOPSIS
+    Runs a batch file (or any command line) in Windows Terminal with live, coloured output
+    and writes exactly what is displayed to a plain-text log (optionally also .html / .rtf).
+
+.DESCRIPTION
+    logterminal.ps1 starts the command through cmd.exe inside a Windows pseudo console (ConPTY).
+    Because the child processes see a real console, they keep producing colours (ANSI escape
+    sequences as well as legacy console colours such as "color 0A" or Write-Host -ForegroundColor).
+
+    The raw output stream is passed straight through to the terminal you are sitting in, so you
+    see everything live. The same stream is fed to a built-in terminal emulator that keeps track
+    of the screen. Whenever a line scrolls off the top of the (emulated) screen it is final and is
+    written to the log immediately. That is how progress bars that redraw themselves with CR or
+    cursor movement end up in the log as the final text only - no duplicates, no escape codes.
+
+    Keyboard input is forwarded to the child, so "pause", "set /p", "choice" and Ctrl+C work as in
+    a normal cmd window.
+
+    Output files:
+      <LogPath>            plain text, UTF-8, one line per displayed line, trailing spaces removed
+      <base>.html          (with -Html) dark page, Windows Terminal "Campbell" colours
+      <base>.rtf           (with -Rtf)  Consolas, text and background colours (Word / WordPad)
+    where <base> is LogPath without its extension. All files are written incrementally and
+    flushed to disk as lines become final (and at least once per second), so a crash or a killed
+    terminal loses at most the lines that were still visible on screen.
+
+.PARAMETER Command
+    Batch file or command line to run (executed as: cmd.exe /s /c "<Command>").
+    Quote it if it contains spaces or arguments, e.g. '"C:\my dir\build.bat" release'.
+
+.PARAMETER LogPath
+    Path of the plain-text log file. Missing folders are created.
+
+.PARAMETER Html
+    Also write <base>.html with text and background colours.
+
+.PARAMETER Rtf
+    Also write <base>.rtf with text and background colours.
+
+.PARAMETER Append
+    Append to existing output files instead of overwriting them.
+
+.PARAMETER KeepWrap
+    By default a long line that wraps in the terminal is written to the log as one long line.
+    With -KeepWrap each wrapped screen row becomes its own log line (exactly as laid out on screen).
+
+.PARAMETER Width
+    Override the width (columns) of the pseudo console. Default: current window width.
+
+.PARAMETER Height
+    Override the height (rows) of the pseudo console. Default: current window height.
+
+.EXAMPLE
+    .\logterminal.ps1 mybatchfile.bat "C:\temp\mybatchfile.log" -rtf -html
+    Runs mybatchfile.bat and writes C:\temp\mybatchfile.log, C:\temp\mybatchfile.html and
+    C:\temp\mybatchfile.rtf.
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\logterminal.ps1 "build.bat release" .\logs\build.log
+    Runs from a cmd prompt without changing the execution policy.
+
+.EXAMPLE
+    .\logterminal.ps1 'dir /s C:\Windows\System32' dir.log -Append
+
+.INPUTS
+    None.
+
+.OUTPUTS
+    None. The script's exit code is the exit code of the command.
+
+.NOTES
+    Requires Windows 10 version 1809 or later (ConPTY) and Windows PowerShell 5.1 or PowerShell 7.
+    No modules, no installs - everything is in this one file.
+    Exit code 2 = usage error, 3 = could not start (e.g. ConPTY missing, log file locked).
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)]
+    [string]$Command,
+
+    [Parameter(Position = 1)]
+    [string]$LogPath,
+
+    [switch]$Html,
+    [switch]$Rtf,
+    [switch]$Append,
+    [switch]$KeepWrap,
+    [int]$Width = 0,
+    [int]$Height = 0
+)
+
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+
+function Show-Usage {
+    Write-Host ''
+    Write-Host 'Usage:  .\logterminal.ps1 <command or batch file> <logfile> [-Html] [-Rtf] [-Append] [-KeepWrap]'
+    Write-Host 'Example: .\logterminal.ps1 mybatchfile.bat "C:\temp\mybatchfile.log" -rtf -html'
+    Write-Host 'Help:    Get-Help .\logterminal.ps1 -Full'
+    Write-Host ''
+}
+
+if ([string]::IsNullOrWhiteSpace($Command) -or [string]::IsNullOrWhiteSpace($LogPath)) {
+    Write-Host 'logterminal: both a command and a log file path are required.' -ForegroundColor Red
+    Show-Usage
+    exit 2
+}
+
+if ($env:OS -ne 'Windows_NT' -or -not [System.IO.Path]::DirectorySeparatorChar.Equals([char]'\')) {
+    Write-Host 'logterminal: this script uses the Windows pseudo console (ConPTY) and only runs on Windows 10 1809 or later.' -ForegroundColor Red
+    exit 3
+}
+
+# ---------------------------------------------------------------------------------------------
+# Embedded C# (terminal emulator, log writers, ConPTY host). Compiles with the C# 5 compiler used
+# by Windows PowerShell 5.1 and with PowerShell 7.
+# ---------------------------------------------------------------------------------------------
+$LogTerminalSource = @'
+__CSHARP__
+'@
+
+if (-not ('LogTerminal.PtySession' -as [type])) {
+    try {
+        Add-Type -TypeDefinition $LogTerminalSource -Language CSharp -ErrorAction Stop
+    }
+    catch {
+        Write-Host 'logterminal: failed to compile the embedded C# code.' -ForegroundColor Red
+        Write-Host $_.Exception.Message -ForegroundColor Red
+        exit 3
+    }
+}
+
+if (-not [LogTerminal.HostConsole]::IsConPtyAvailable()) {
+    Write-Host 'logterminal: CreatePseudoConsole is not available. Windows 10 version 1809 (October 2018 Update) or later is required.' -ForegroundColor Red
+    exit 3
+}
+
+# ----- resolve paths -------------------------------------------------------------------------
+$cwd = $null
+try { if ($PWD.Provider.Name -eq 'FileSystem') { $cwd = $PWD.ProviderPath } } catch { }
+if (-not $cwd) { $cwd = [System.IO.Directory]::GetCurrentDirectory() }
+
+$logFull = $LogPath
+if (-not [System.IO.Path]::IsPathRooted($logFull)) { $logFull = Join-Path $cwd $logFull }
+$logFull = [System.IO.Path]::GetFullPath($logFull)
+$logDir = [System.IO.Path]::GetDirectoryName($logFull)
+$baseName = [System.IO.Path]::GetFileNameWithoutExtension($logFull)
+if ([string]::IsNullOrEmpty($baseName)) { $baseName = 'logterminal' }
+$htmlFull = Join-Path $logDir ($baseName + '.html')
+$rtfFull = Join-Path $logDir ($baseName + '.rtf')
+
+try {
+    if (-not (Test-Path -LiteralPath $logDir -PathType Container)) {
+        [void](New-Item -ItemType Directory -Path $logDir -Force)
+    }
+}
+catch {
+    Write-Host ("logterminal: cannot create the output folder '{0}': {1}" -f $logDir, $_.Exception.Message) -ForegroundColor Red
+    exit 3
+}
+
+# ----- build the command line ----------------------------------------------------------------
+$cmdText = $Command.Trim()
+if ($cmdText -notmatch '^"' -and $cmdText -match '\s') {
+    # a path with spaces that was passed unquoted (e.g. via tab completion): quote it for cmd
+    $candidate = $cmdText
+    if (-not [System.IO.Path]::IsPathRooted($candidate)) { $candidate = Join-Path $cwd $candidate }
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $cmdText = '"' + $cmdText + '"' }
+}
+elseif ($cmdText -notmatch '\s' -and $cmdText -match '\.(bat|cmd)$') {
+    $candidate = $cmdText
+    if (-not [System.IO.Path]::IsPathRooted($candidate)) { $candidate = Join-Path $cwd $candidate }
+    if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        Write-Host ("logterminal: warning - '{0}' was not found in '{1}'; cmd.exe will search the PATH." -f $cmdText, $cwd) -ForegroundColor Yellow
+    }
+}
+$comSpec = $env:ComSpec
+if ([string]::IsNullOrEmpty($comSpec)) { $comSpec = 'cmd.exe' }
+$cmdLine = '"' + $comSpec + '" /s /c "' + $cmdText + '"'
+Write-Verbose ("command line: " + $cmdLine)
+
+# ----- run -----------------------------------------------------------------------------------
+$ESC = [char]27
+$hostConsole = $null
+$emulator = $null
+$session = $null
+$exitCode = 1
+$finished = $false
+$startedAt = Get-Date
+
+try {
+    $hostConsole = New-Object LogTerminal.HostConsole
+    $cols = 0; $rows = 0; $cursorRow = 0
+    [void]$hostConsole.GetWindow([ref]$cols, [ref]$rows, [ref]$cursorRow)
+    if ($Width -gt 0) { $cols = $Width }
+    if ($Height -gt 0) { $rows = $Height }
+    if ($cols -lt 20) { $cols = 20 }
+    if ($rows -lt 3) { $rows = 3 }
+
+    $emulator = New-Object LogTerminal.Emulator($cols, $rows, (-not $KeepWrap))
+    try {
+        $emulator.AddSink((New-Object LogTerminal.TextSink($logFull, [bool]$Append)))
+        if ($Html) { $emulator.AddSink((New-Object LogTerminal.HtmlSink($htmlFull, [bool]$Append, ('logterminal - ' + $cmdText)))) }
+        if ($Rtf) { $emulator.AddSink((New-Object LogTerminal.RtfSink($rtfFull, [bool]$Append, $cols))) }
+    }
+    catch {
+        $msg = $_.Exception.Message
+        if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
+        Write-Host ("logterminal: cannot open the output file: {0}" -f $msg) -ForegroundColor Red
+        Write-Host '             (is it open in another program, or is the folder read-only?)' -ForegroundColor Red
+        $emulator.CloseSinks()
+        exit 3
+    }
+
+    Write-Verbose ("pseudo console size: {0}x{1}; log: {2}" -f $cols, $rows, $logFull)
+
+    $session = New-Object LogTerminal.PtySession($cmdLine, $cwd, $emulator, $hostConsole, $cols, $rows)
+    $hostConsole.EnableVtModes()
+    if ($hostConsole.OutputIsConsole -and $Width -le 0 -and $Height -le 0) {
+        # Scroll what is currently on screen into the scrollback and home the cursor, so that the
+        # absolute cursor positions ConPTY emits line up with the terminal window.
+        $hostConsole.Write("`r" + ("`n" * $rows) + $ESC + '[H')
+    }
+    $session.Start()
+
+    $lastFlush = [DateTime]::UtcNow
+    while (-not $session.WaitForExit(200)) {
+        $c = 0; $r = 0; $dummy = 0
+        if ($Width -le 0 -and $Height -le 0 -and $hostConsole.GetWindow([ref]$c, [ref]$r, [ref]$dummy)) {
+            if ($c -ne $cols -or $r -ne $rows) {
+                $cols = $c; $rows = $r
+                $session.Resize($cols, $rows)
+            }
+        }
+        if (([DateTime]::UtcNow - $lastFlush).TotalMilliseconds -ge 1000) {
+            $session.Flush()
+            $lastFlush = [DateTime]::UtcNow
+        }
+    }
+    $exitCode = $session.Finish()
+    $finished = $true
+}
+catch {
+    Write-Host ''
+    Write-Host ("logterminal: error - {0}" -f $_.Exception.Message) -ForegroundColor Red
+    if (-not $session) { $exitCode = 3 }
+}
+finally {
+    # Runs on normal exit, on errors and when the script is stopped with Ctrl+Break.
+    if ($session) {
+        if (-not $finished) {
+            try { $exitCode = $session.Finish() } catch { }
+        }
+        if ($emulator) {
+            [System.Threading.Monitor]::Enter($session.EmulatorLock)
+            try {
+                try { $emulator.Finish() } catch { }
+                try { $emulator.FlushIfDirty() | Out-Null } catch { }
+                try { $emulator.CloseSinks() } catch { }
+            }
+            finally { [System.Threading.Monitor]::Exit($session.EmulatorLock) }
+        }
+        try { $session.Dispose() } catch { }
+    }
+    elseif ($emulator) {
+        try { $emulator.Finish() } catch { }
+        try { $emulator.CloseSinks() } catch { }
+    }
+    if ($hostConsole -and $hostConsole.VtEnabled) {
+        try {
+            $hostConsole.Write($ESC + '[0m' + $ESC + '[?25h')
+            if ($emulator -and $emulator.CursorX -gt 0) { $hostConsole.Write("`r`n") }
+        }
+        catch { }
+        try { $hostConsole.RestoreModes() } catch { }
+    }
+}
+
+if ($emulator) {
+    $elapsed = (Get-Date) - $startedAt
+    $extra = ''
+    if ($Html) { $extra += ', ' + $htmlFull }
+    if ($Rtf) { $extra += ', ' + $rtfFull }
+    Write-Host ("logterminal: exit code {0}, {1} lines written to {2}{3} ({4:hh\:mm\:ss} elapsed)" -f $exitCode, $emulator.LineCount, $logFull, $extra, $elapsed) -ForegroundColor DarkGray
+}
+exit $exitCode
