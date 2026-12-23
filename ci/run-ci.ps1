@@ -13,7 +13,7 @@ $exe = (Get-Command $Shell).Source
 
 # --- run ------------------------------------------------------------------------------------
 $p = Start-Process -FilePath $exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '.\logterminal.ps1',
-        '.\test_colors.bat', '.\out\t.log', '-html', '-rtf', '-RawDump', '.\out\raw_child.bin', '-AutoKeys', 'N', '-AutoKeysDelay', '12') `
+        '.\test_colors.bat', '.\out\t.log', '-html', '-rtf', '-RawDump', '.\out\raw_child.bin', '-AutoKeys', 'N', '-AutoKeysWhen', 'Did you see colours above') `
         -RedirectStandardOutput out\host_stdout.bin -RedirectStandardError out\stderr.txt -PassThru -Wait -NoNewWindow
 "logterminal exit code: $($p.ExitCode)"
 $p.ExitCode | Set-Content out\exitcode.txt
@@ -46,7 +46,7 @@ $html = Get-Content out\t.html -Raw
 if ($html -notmatch 'color:#C50F1F') { $fail += 'red ANSI colour missing from html' }
 if ($html -notmatch 'background:#0037DA') { $fail += 'blue ANSI background missing from html' }
 if ($html -notmatch 'color:#FF69B4') { $fail += 'truecolor pink missing from html' }
-if ($html -notmatch 'color:#13A10E') { $fail += 'Write-Host Green (legacy attribute) missing from html' }
+if ($html -notmatch 'color:#16C60C') { $fail += 'Write-Host Green (legacy attribute, bright green) missing from html' }
 if ($html -notmatch '</html>') { $fail += 'html footer missing' }
 $rtf = Get-Content out\t.rtf -Raw
 if ($rtf -notmatch '\\cf\d+') { $fail += 'rtf has no colour codes' }

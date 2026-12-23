@@ -44,7 +44,7 @@ or with PowerShell 7: `pwsh -ExecutionPolicy Bypass -File .\logterminal.ps1 ...`
 | `-KeepWrap`         | Write a line that wrapped on screen as several log lines (one per screen row) instead of joining it back into one long line. |
 | `-Width`, `-Height` | Force the size of the pseudo console (default: the current window size). |
 | `-RawDump <file>`   | Diagnostic: also save the raw byte stream from the pseudo console (escape codes included). Attach it when reporting a logging problem. |
-| `-AutoKeys <text>`, `-AutoKeysDelay <sec>` | Type `<text>` into the child automatically after the delay (unattended runs / tests). |
+| `-AutoKeys <text>`, `-AutoKeysDelay <sec>`, `-AutoKeysWhen <regex>` | Type `<text>` into the child automatically, after the delay or as soon as the screen text matches the regex (unattended runs / tests). |
 
 Switch names are case-insensitive, so `-rtf -html` as in the examples is fine.
 `Get-Help .\logterminal.ps1 -Full` shows the built-in help.
@@ -112,6 +112,14 @@ positions that ConPTY emits in line with your window. Nothing is lost; scroll up
   the very end.** The `.html` and `.log` need no repair.
 
 ## Limitations / notes
+
+- **The CMD `color` command recolours the whole screen.** `color 0A` does not just affect new text: it rewrites
+  the colour of every cell currently in the window (try it in a plain cmd window), and ConPTY then repaints the
+  window in that colour. logterminal records what the screen shows, so lines that are still on screen at that
+  moment are logged in the new colour, while lines that had already scrolled off keep the colours they had.
+  A batch file that does `color 0A` at the top is fine (everything is green, as displayed); one that switches
+  colours back and forth mid-run will leave the still-visible lines in the last colour. `test_color_command.bat`
+  demonstrates this.
 
 * Legacy colours set with `color`/`SetConsoleTextAttribute` arrive as the 16 standard colours
   and are shown with Windows Terminal's default *Campbell* palette in the `.html`/`.rtf`. If you

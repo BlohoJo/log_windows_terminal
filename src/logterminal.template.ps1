@@ -60,7 +60,11 @@
     (for unattended runs / tests, e.g. -AutoKeys 'N').
 
 .PARAMETER AutoKeysDelay
-    Seconds to wait before sending -AutoKeys. Default: 5.
+    Seconds to wait before sending -AutoKeys. Default: 5. Ignored when -AutoKeysWhen is given.
+
+.PARAMETER AutoKeysWhen
+    Regular expression; -AutoKeys is sent as soon as the text currently on screen matches it
+    (e.g. -AutoKeysWhen 'Press any key'), instead of after a fixed delay.
 
 .EXAMPLE
     .\logterminal.ps1 mybatchfile.bat "C:\temp\mybatchfile.log" -rtf -html
@@ -101,7 +105,8 @@ param(
     [int]$Height = 0,
     [string]$RawDump = '',
     [string]$AutoKeys = '',
-    [int]$AutoKeysDelay = 5
+    [int]$AutoKeysDelay = 5,
+    [string]$AutoKeysWhen = ''
 )
 
 Set-StrictMode -Version 2
@@ -242,10 +247,15 @@ try {
     $lastFlush = [DateTime]::UtcNow
     $autoKeysSent = ($AutoKeys -eq '')
     while (-not $session.WaitForExit(200)) {
-        if (-not $autoKeysSent -and ((Get-Date) - $startedAt).TotalSeconds -ge $AutoKeysDelay) {
-            # diagnostic / unattended use: type these keys into the child after the delay
-            $session.SendInput($AutoKeys)
-            $autoKeysSent = $true
+        if (-not $autoKeysSent) {
+            # unattended use / tests: type these keys into the child when a prompt appears or after a delay
+            $due = $false
+            if ($AutoKeysWhen) {
+                [System.Threading.Monitor]::Enter($session.EmulatorLock)
+                try { $due = ($emulator.ScreenText() -match $AutoKeysWhen) } finally { [System.Threading.Monitor]::Exit($session.EmulatorLock) }
+            }
+            elseif (((Get-Date) - $startedAt).TotalSeconds -ge $AutoKeysDelay) { $due = $true }
+            if ($due) { $session.SendInput($AutoKeys); $autoKeysSent = $true }
         }
         $c = 0; $r = 0; $dummy = 0
         if ($Width -le 0 -and $Height -le 0 -and $hostConsole.GetWindow([ref]$c, [ref]$r, [ref]$dummy)) {
