@@ -1,2 +1,135 @@
-# log_windows_terminal
-Run a long batch file (or any command line) in Windows Terminal, **see its output live with all its colours**, and get a plain-text log that contains **exactly what was displayed** - no ANSI escape codes, no duplicated progress-bar redraws, no invisible characters. Optionally also writes a `.html` and/or `.rtf` copy with text and background colors.
+# logterminal.ps1
+
+Run a long batch file (or any command line) in Windows Terminal, **see its output live with all
+its colours**, and get a plain-text log that contains **exactly what was displayed** – no ANSI
+escape codes, no duplicated progress-bar redraws, no invisible characters. Optionally also writes
+an `.html` and/or `.rtf` copy with text and background colours.
+
+Single file, no modules, no installs. Works with Windows PowerShell 5.1 and PowerShell 7.
+
+## Requirements
+
+* Windows 10 version 1809 (October 2018 Update) or later – 22H2 is fine. Windows 11 works too.
+  (The script uses the Windows pseudo console, ConPTY, which appeared in 1809.)
+* Windows PowerShell 5.1 (built in) or PowerShell 7.
+* Windows Terminal recommended; the classic console window also works.
+
+## Usage
+
+```powershell
+.\logterminal.ps1 mybatchfile.bat "C:\temp\mybatchfile.log"
+.\logterminal.ps1 mybatchfile.bat "C:\temp\mybatchfile.log" -rtf -html
+```
+
+The second example writes `C:\temp\mybatchfile.log`, `C:\temp\mybatchfile.html` and
+`C:\temp\mybatchfile.rtf` (same folder and base name as the log).
+
+If your execution policy blocks scripts, run it like this (from PowerShell or from cmd):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\logterminal.ps1 mybatchfile.bat "C:\temp\mybatchfile.log" -rtf -html
+```
+
+or with PowerShell 7: `pwsh -ExecutionPolicy Bypass -File .\logterminal.ps1 ...`
+
+### Parameters
+
+| Parameter           | Meaning |
+|---------------------|---------|
+| `Command` (pos. 1)  | Batch file or any command line. It is run as `cmd.exe /s /c "<Command>"`, so anything that works at a cmd prompt works here. Quote it if it contains spaces or arguments: `'"C:\my dir\build.bat" release'`. |
+| `LogPath` (pos. 2)  | Plain-text log file. Missing folders are created. |
+| `-Html`             | Also write `<base>.html` (dark page, Windows Terminal "Campbell" colours). |
+| `-Rtf`              | Also write `<base>.rtf` (Consolas, text + background colours; opens in Word / WordPad / LibreOffice). |
+| `-Append`           | Append to existing output files instead of overwriting. |
+| `-KeepWrap`         | Write a line that wrapped on screen as several log lines (one per screen row) instead of joining it back into one long line. |
+| `-Width`, `-Height` | Force the size of the pseudo console (default: the current window size). |
+
+Switch names are case-insensitive, so `-rtf -html` as in the examples is fine.
+`Get-Help .\logterminal.ps1 -Full` shows the built-in help.
+
+The script's exit code is the exit code of the command (`$LASTEXITCODE` after the run).
+Exit code 2 = wrong usage, 3 = could not start (no ConPTY, log file locked, ...).
+
+### Try it
+
+```powershell
+.\logterminal.ps1 .\test_colors.bat .\out\test_colors.log -html -rtf
+$LASTEXITCODE        # 7 - set by test_colors.bat on purpose
+notepad .\out\test_colors.log
+```
+
+`test_colors.bat` prints ANSI colours (16, 256 and 24-bit), legacy console colours
+(`Write-Host -ForegroundColor`, `color 0A`), a progress bar that redraws with CR, a two-line
+status that redraws with cursor-up, a long line that wraps, Unicode text, tabs, a `choice` prompt
+(to check that your keyboard reaches the batch) and a window-title escape. In the `.log` every
+line must appear once, the progress bar only as `100%`, and there must be no escape codes.
+
+## How it works
+
+Piping, `Start-Transcript` or `Tee-Object` strip colours because programs notice they are not
+writing to a console; and stripping escape codes out of a raw stream gives duplicated lines and
+garbage because of cursor movement and screen repaints. So instead:
+
+1. The command runs inside a **pseudo console** (ConPTY) that has the same size as your terminal
+   window. The child processes see a real console and keep producing colours – ANSI sequences as
+   well as legacy console attributes, which ConPTY converts to ANSI.
+2. The raw output stream is **passed straight through to your terminal**, so you see everything
+   live, in colour. Your keyboard is forwarded to the child, so `pause`, `set /p`, `choice` and
+   Ctrl+C (`Terminate batch job (Y/N)?`) behave as in a normal cmd window. Window resizes are
+   forwarded as well.
+3. The same stream is fed to a **built-in terminal emulator** (screen buffer with per-cell
+   colours/attributes; handles CR, LF, BS, tabs, SGR colours, cursor positioning, erase,
+   insert/delete, scroll regions, alternate screen, wrapping, UTF-8 split across reads, ...).
+   ConPTY repaints the screen with cursor moves; the emulator turns that back into what is really
+   shown.
+4. When a line **scrolls off the top** of the emulated screen it cannot change any more, so it is
+   written to the log (and `.html` / `.rtf`) immediately and flushed to disk. The files are also
+   flushed every second. Lines that are still on screen when the command ends are written then.
+   If the batch clears the screen (`cls`), what was visible is written first, so nothing you saw
+   is lost. Ctrl+Break / errors go through a `try/finally` that writes the remaining screen lines
+   and closes the files properly.
+
+Before the command starts, the script scrolls the current window contents into the terminal's
+scrollback and starts at the top of a clean window – this is what keeps the absolute cursor
+positions that ConPTY emits in line with your window. Nothing is lost; scroll up to see it.
+
+## Output formats
+
+* **.log** – UTF-8 (no BOM), Windows line endings, trailing spaces removed, tabs expanded to the
+  columns they occupied on screen. Lines that soft-wrapped in the window are joined back into one
+  logical line (use `-KeepWrap` to keep the screen layout).
+* **.html** – one `<pre>` block on a dark background, `<span>` elements for foreground/background
+  colours (bold renders as the bright colour, like Windows Terminal). The header is written first
+  and lines are appended as they become final, so the file opens in a browser even while the run
+  is in progress or after a crash.
+* **.rtf** – Consolas 9 pt, landscape, colour table with the 16 Campbell colours plus the xterm
+  256-colour palette (24-bit colours are mapped to the nearest entry). Lines are padded to the
+  terminal width with the dark background so the page looks like the terminal. Written
+  incrementally; the closing brace is added at the end. **If a run is interrupted hard (power
+  loss, terminal killed) the `.rtf` may lack its final `}` – open it in Notepad and add a `}` at
+  the very end.** The `.html` and `.log` need no repair.
+
+## Limitations / notes
+
+* Legacy colours set with `color`/`SetConsoleTextAttribute` arrive as the 16 standard colours
+  and are shown with Windows Terminal's default *Campbell* palette in the `.html`/`.rtf`. If you
+  use a different colour scheme in Windows Terminal, the live display uses your scheme while the
+  files use Campbell.
+* Only the final state of full-screen programs (anything using the alternate screen, e.g. some
+  editors) is logged, as it looked when the program exited.
+* Resizing the window during the run is supported, but programs that repaint their whole screen
+  after a resize may cause a few lines to be logged twice. Best to leave the window size alone
+  during long runs.
+* The log reflects the *displayed* text: a program that overwrites a line keeps only the last
+  version, exactly as you see it on screen.
+* The first run in a PowerShell session takes a second longer: the embedded C# is compiled
+  in memory with the compiler that ships with Windows (nothing is installed, nothing is written
+  to disk apart from your log files).
+
+## Files
+
+* `logterminal.ps1` – the script (everything is in this one file)
+* `test_colors.bat` – demo/verification batch file
+* `src/` – the embedded C# as a separate file plus `build.py`, which re-embeds it into the `.ps1`
+* `tests/` – emulator/log-writer unit tests (`run_tests.sh`; needs mono `mcs` on Linux/macOS or
+  `csc` on Windows)
