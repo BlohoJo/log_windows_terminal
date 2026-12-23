@@ -596,7 +596,8 @@ namespace LogTerminal
                     case 1049:
                         if (set) EnterAlt(true); else LeaveAlt(true);
                         break;
-                    default: break; // 25 (cursor), 1, 12, 2004, 9001, 1004 ...
+                    case 9001: _win32Input = set; break; // ConPTY asks the terminal for win32-input-mode key records
+                    default: break; // 25 (cursor), 1, 12, 2004, 1004 ...
                 }
             }
         }
@@ -909,6 +910,14 @@ namespace LogTerminal
             }
             _sinks.Clear();
         }
+
+        private bool _win32Input;
+        // True after the pseudo console sent ESC[?9001h (win32-input-mode): keys must then be sent as
+        // ESC[Vk;Sc;Uc;Kd;Cs;Rc_ records rather than plain characters. Newer conhost versions
+        // (Windows 11 / Server 2022+) request this; plain characters would be re-synthesised into
+        // key events by VkKeyScan, including a separate Shift press that makes choice.exe discard
+        // the key (microsoft/terminal#3608).
+        public bool Win32InputMode { get { return _win32Input; } }
 
         // Current screen as plain text (for tests / diagnostics).
         public string ScreenText()
@@ -1270,6 +1279,8 @@ namespace LogTerminal
             [FieldOffset(6)] public short SizeY;
         }
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern short VkKeyScanW(char ch);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr h, out uint mode);
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr h, uint mode);
@@ -1536,11 +1547,19 @@ namespace LogTerminal
                 int read;
                 if (!Native.ReadConsoleInputW(hIn, recs, recs.Length, out read)) break;
                 sb.Length = 0;
+                bool win32;
+                lock (_emuLock) { win32 = _emu.Win32InputMode; }
                 for (int i = 0; i < read; i++)
                 {
                     if (recs[i].EventType == Native.KEY_EVENT)
                     {
-                        if (recs[i].bKeyDown != 0 && recs[i].UnicodeChar != '\0')
+                        if (win32)
+                        {
+                            // Pass the key event through unchanged (arrows, F-keys, modifiers included).
+                            AppendWin32Key(sb, recs[i].wVirtualKeyCode, recs[i].wVirtualScanCode, recs[i].UnicodeChar,
+                                           recs[i].bKeyDown != 0, recs[i].dwControlKeyState, recs[i].wRepeatCount);
+                        }
+                        else if (recs[i].bKeyDown != 0 && recs[i].UnicodeChar != '\0')
                         {
                             int rep = recs[i].wRepeatCount; if (rep < 1) rep = 1;
                             for (int k = 0; k < rep; k++) sb.Append(recs[i].UnicodeChar);
@@ -1552,13 +1571,58 @@ namespace LogTerminal
             }
         }
 
-        // Text typed by the user (or terminal replies such as cursor position reports) -> child.
+        // Raw bytes -> the child's input pipe (plain text, VT replies or win32-input-mode records).
         public void SendInput(string text)
         {
             if (_inWrite == IntPtr.Zero) return;
             byte[] b = Encoding.UTF8.GetBytes(text);
             int written;
             Native.WriteFile(_inWrite, b, b.Length, out written, IntPtr.Zero);
+        }
+
+        // Type text into the child. In win32-input-mode each character becomes one key-down /
+        // key-up record pair (virtual key and shift state from the host keyboard layout when
+        // available), otherwise the characters are written as-is.
+        public void SendText(string text)
+        {
+            bool win32;
+            lock (_emuLock) { win32 = _emu.Win32InputMode; }
+            if (!win32) { SendInput(text); return; }
+            StringBuilder sb = new StringBuilder();
+            foreach (char ch in text)
+            {
+                ushort vk = 0, sc = 0; uint ctrl = 0;
+                if (ch == '\r' || ch == '\n') { vk = 0x0D; }
+                else if (ch == '\t') { vk = 0x09; }
+                else if (ch == 0x1B) { vk = 0x1B; }
+                else if (ch == '\b') { vk = 0x08; }
+                else
+                {
+                    short scan = Native.VkKeyScanW(ch);
+                    if (scan != -1)
+                    {
+                        vk = (ushort)(scan & 0xFF);
+                        int shift = (scan >> 8) & 0xFF;
+                        if ((shift & 1) != 0) ctrl |= 0x0010;   // SHIFT_PRESSED
+                        if ((shift & 2) != 0) ctrl |= 0x0008;   // LEFT_CTRL_PRESSED
+                        if ((shift & 4) != 0) ctrl |= 0x0002;   // LEFT_ALT_PRESSED
+                    }
+                }
+                if (vk != 0) { uint m = Native.MapVirtualKeyW(vk, 0); if (m <= 0xFFFF) sc = (ushort)m; }
+                char uc = (ch == '\n') ? '\r' : ch;
+                AppendWin32Key(sb, vk, sc, uc, true, ctrl, 1);
+                AppendWin32Key(sb, vk, sc, uc, false, ctrl, 1);
+            }
+            SendInput(sb.ToString());
+        }
+
+        // win32-input-mode key record: ESC [ Vk ; Sc ; Uc ; Kd ; Cs ; Rc _
+        internal static void AppendWin32Key(StringBuilder sb, ushort vk, ushort sc, char uc, bool down, uint ctrl, int repeat)
+        {
+            if (repeat < 1) repeat = 1;
+            sb.Append((char)0x1B).Append('[')
+              .Append((int)vk).Append(';').Append((int)sc).Append(';').Append((int)uc).Append(';')
+              .Append(down ? 1 : 0).Append(';').Append(ctrl).Append(';').Append(repeat).Append('_');
         }
 
         public void Resize(int cols, int rows)

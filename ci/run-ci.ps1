@@ -27,7 +27,7 @@ $exe = $exeCmd.Source
 # '\[Y,N\]\?' has no spaces (see NOTE above) and survives line wrapping of the prompt text.
 $promptRegex = '\[Y,N\]\?'
 $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '.\logterminal.ps1',
-             '.\test_colors.bat', '.\out\t.log', '-html', '-rtf',
+             '.\test_colors.bat', '.\out\t.log', '-html', '-rtf', '-Verbose',
              '-RawDump', '.\out\raw_child.bin',
              '-AutoKeys', 'N', '-AutoKeysWhen', $promptRegex)
 foreach ($a in $argList) { if ($a -match '\s') { Write-Host "::error::argument '$a' contains whitespace and would be split by Start-Process"; exit 1 } }
@@ -72,7 +72,11 @@ else {
     if ($taskA.Count -ne 1) { $fail += "'Task A' appears $($taskA.Count) times, expected exactly once" }
     if ($log -match 'logterminal title test') { $fail += 'OSC window title leaked into .log' }
     if ($log -notmatch "h$([char]0xE9)llo w$([char]0xF6)rld") { $fail += 'unicode text (héllo wörld) missing' }
-    if ($log -notmatch 'you chose 2') { $fail += "auto-typed 'N' did not reach the child (expected 'you chose 2')" }
+    if ($log -notmatch 'you chose 2') {
+        $hostOut = ReadRaw 'out\host_stdout.bin'
+        if ($hostOut -notmatch 'AutoKeys sent') { $fail += "-AutoKeysWhen '$promptRegex' never matched the screen, so 'N' was never typed" }
+        else { $fail += "auto-typed 'N' was sent ($(([regex]'AutoKeys sent[^\r\n]*').Match($hostOut).Value)) but did not reach the child (expected 'you chose 2')" }
+    }
     if ($log -notmatch '=== done - exiting with code 7 ===') { $fail += 'final line of test_colors.bat missing from .log' }
 }
 

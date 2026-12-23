@@ -255,7 +255,11 @@ try {
                 try { $due = ($emulator.ScreenText() -match $AutoKeysWhen) } finally { [System.Threading.Monitor]::Exit($session.EmulatorLock) }
             }
             elseif (((Get-Date) - $startedAt).TotalSeconds -ge $AutoKeysDelay) { $due = $true }
-            if ($due) { $session.SendInput($AutoKeys); $autoKeysSent = $true }
+            if ($due) {
+                $session.SendText($AutoKeys)
+                $autoKeysSent = $true
+                Write-Verbose ("AutoKeys sent after {0:0.0}s (win32-input-mode: {1})" -f ((Get-Date) - $startedAt).TotalSeconds, $emulator.Win32InputMode)
+            }
         }
         $c = 0; $r = 0; $dummy = 0
         if ($Width -le 0 -and $Height -le 0 -and $hostConsole.GetWindow([ref]$c, [ref]$r, [ref]$dummy)) {
