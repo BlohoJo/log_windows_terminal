@@ -23,12 +23,7 @@ echo [2] Legacy console colours (SetConsoleTextAttribute via PowerShell Write-Ho
 powershell -NoProfile -Command "Write-Host '  Write-Host Green' -ForegroundColor Green; Write-Host '  Write-Host Yellow on DarkBlue' -ForegroundColor Yellow -BackgroundColor DarkBlue; Write-Host '  Write-Host Red' -ForegroundColor Red; Write-Host '  Write-Host Cyan on DarkGray' -ForegroundColor Cyan -BackgroundColor DarkGray"
 echo.
 
-echo [3] Legacy "color" command in a child cmd (whole-screen attribute, then reset)
-cmd /c "color 0A & echo   this line was printed after 'color 0A' (bright green on black) & color 07"
-echo   back to normal colours
-echo.
-
-echo [4] Progress bar redrawn with carriage return (log must contain only the final state)
+echo [3] Progress bar redrawn with carriage return (log must contain only the final state)
 for /l %%i in (0,20,100) do (
     set "bar="
     for /l %%j in (20,20,%%i) do set "bar=!bar!####"
@@ -39,7 +34,7 @@ for /l %%i in (0,20,100) do (
 echo.
 echo.
 
-echo [5] Two-line status redrawn with cursor-up (ESC[2A)
+echo [4] Two-line status redrawn with cursor-up (ESC[2A)
 for /l %%i in (1,1,3) do (
     echo   Task A: step %%i of 3   !ESC![K
     echo   Task B: step %%i of 3   !ESC![K
@@ -48,25 +43,33 @@ for /l %%i in (1,1,3) do (
 )
 echo.
 
-echo [6] A long line that wraps in the terminal window
+echo [5] A long line that wraps in the terminal window
 echo   0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789-END
 echo.
 
-echo [7] Unicode (via PowerShell, UTF-8 output)
+echo [6] Unicode (via PowerShell, UTF-8 output)
 powershell -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; '  h' + [char]0xE9 + 'llo w' + [char]0xF6 + 'rld ' + [char]0x2713 + ' ' + [char]0x65E5 + [char]0x672C + [char]0x8A9E"
 echo.
 
-echo [8] Tabs:	col8	col16	col24
+echo [7] Tabs:	col8	col16	col24
 echo.
 
-echo [9] Keyboard input is forwarded: press Y or N (defaults to Y after 15 seconds)
+echo [8] Keyboard input is forwarded: press Y or N (defaults to Y after 15 seconds)
 choice /c YN /t 15 /d Y /m "  Did you see colours above"
 echo   you chose %errorlevel% (1 = Y, 2 = N)
 echo.
 
-echo [10] Window title set with ESC]0;...BEL (must not appear in the log)
+echo [9] Window title set with ESC]0;...BEL (must not appear in the log)
 <nul set /p ".=!ESC!]0;logterminal title test!ESC!\"
 echo   title changed (check the tab title)
+echo.
+
+echo [10] Legacy "color" command in a child cmd - runs LAST on purpose:
+echo      "color" changes the attribute of EVERY cell on the screen, so it
+echo      recolours all text above it (bright green), and "color 07" then turns
+echo      everything grey. That is normal console behaviour, not a logging bug.
+cmd /c "color 0A & echo   this line was printed after 'color 0A' (bright green on black) & color 07"
+echo   back to normal colours (everything above is now grey too)
 echo.
 
 echo === done - exiting with code 7 ===
